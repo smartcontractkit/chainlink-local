@@ -103,6 +103,8 @@ for (const ccipVersion of VERSIONS) {
 
       assert.equal(result.state, "Success", result.error);
       assert.equal(result.messageId, sent.messageId);
+      assert.equal(result.gasLimit, 500_000n);
+      assert.ok(result.gasUsed !== undefined && result.gasUsed > 0n && result.gasUsed < result.gasLimit, `gasUsed ${result.gasUsed}`);
       assert.match(result.evmTransactionHash, /^0x[0-9a-f]{64}$/);
       assert.equal(await evmReceiver.messageCount(), 1n);
       assert.equal(await evmReceiver.latestSourceChainSelector(), SOLANA_SELECTOR);
@@ -188,6 +190,16 @@ for (const ccipVersion of VERSIONS) {
       assert.equal(retried.error, undefined);
       assert.equal(await evmReceiver.messageCount(), countBefore + 1n);
       assert.equal(await lane.getExecutionState(sent.messageId), SUCCESS);
+    });
+
+    it("names the gas limit when the receiver runs out of gas", async () => {
+      const sent = await svm.send({ sender: wallet, receiver: await evmReceiver.getAddress(), data: Buffer.from("too little gas"), gasLimit: 30_000n });
+      const [result] = await routeFromSvm(svm, lane, sent);
+      console.log(`[svm-result] out of gas@${ccipVersion}: ${result.error}`);
+      assert.equal(result.state, "Failure");
+      assert.equal(result.gasLimit, 30_000n);
+      assert.equal(result.gasUsed, undefined);
+      assert.match(result.error ?? "", /ran out of gas or reverted without data \(gas limit 30000\).*raise the gas limit/);
     });
 
     it("returns Failure for a token the escrow cannot cover, and rolls the attempt back", async () => {
