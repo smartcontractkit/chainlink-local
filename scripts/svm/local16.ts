@@ -22,7 +22,7 @@ import {
 } from "@solana/web3.js";
 import { resolveArtifacts } from "./artifacts.ts";
 import { EVM_CHAIN_SELECTOR, SEEDS, SVM_CHAIN_SELECTOR, pda, selectorSeed } from "./constants.ts";
-import { checkDeliverOptions, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
+import { checkDeliverOptions, checkRetryComputeUnits, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
 import {
   encodeCommitReport,
   encodeExecutionReport,
@@ -72,18 +72,6 @@ export async function startSvmLocal16(): Promise<SvmLocal> {
   }
 }
 
-/** Solana's per-transaction compute-unit cap. */
-const MAX_TRANSACTION_COMPUTE_UNITS = 1_400_000;
-
-/** The compute-unit limit of a retry: `requested`, else `previous`. Throws above Solana's cap of 1,400,000. */
-export function checkRetryComputeUnits(requested: number | undefined, previous: number): number {
-  const units = requested ?? previous;
-  if (!Number.isInteger(units) || units < 0 || units > MAX_TRANSACTION_COMPUTE_UNITS) {
-    throw new Error(`retry: computeUnits must be an integer from 0 to ${MAX_TRANSACTION_COMPUTE_UNITS.toLocaleString("en-US")} (Solana's limit per transaction), got ${units}`);
-  }
-  return units;
-}
-
 /** What `retry` needs to rebuild the execution of a committed message. */
 interface Delivered16 {
   message: Message16;
@@ -93,6 +81,8 @@ interface Delivered16 {
   /** Message accounts, then token accounts: the execute instruction's remaining accounts. */
   accounts: { pubkey: PublicKey; isWritable: boolean; isSigner: boolean }[];
   tokenIndexes: Buffer;
+  /** For the failure reason. Undefined for a token-only message. */
+  receiver: PublicKey | undefined;
   /** Compute-unit limit of the first attempt, the default for a retry. */
   computeUnits: number;
 }
@@ -252,6 +242,7 @@ class Local16 implements SvmLocal {
       sourceChainSelector,
       accounts: [...messageAccounts, ...tokenAccounts],
       tokenIndexes: token ? Buffer.from([messageAccounts.length]) : Buffer.alloc(0),
+      receiver: options.receiverProgram,
       computeUnits,
     };
     this.delivered.set(messageId, record);
@@ -296,7 +287,7 @@ class Local16 implements SvmLocal {
       state: outcome.err === null ? "Success" : "Failure",
       computeUnitsUsed: outcome.computeUnitsUsed,
       logs: outcome.logs,
-      ...(outcome.err === null ? {} : { error: describeFailure(outcome.err, outcome.logs, outcome.computeUnitsUsed, computeUnits) }),
+      ...(outcome.err === null ? {} : { error: describeFailure(outcome.err, outcome.logs, outcome.computeUnitsUsed, computeUnits, record.receiver) }),
     };
   }
 

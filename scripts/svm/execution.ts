@@ -123,12 +123,39 @@ export async function writeLookupTable(
   return table;
 }
 
-/** Turns a failed transaction into a sentence: the Anchor error, the compute budget, the heap, or the raw error. */
-export function describeFailure(err: unknown, logs: string[], used: number, limit: number): string {
+/** Solana's per-transaction compute-unit cap. */
+const MAX_TRANSACTION_COMPUTE_UNITS = 1_400_000;
+
+/** The compute-unit limit of a retry: `requested`, else `previous`. Throws above Solana's cap of 1,400,000. */
+export function checkRetryComputeUnits(requested: number | undefined, previous: number): number {
+  const units = requested ?? previous;
+  if (!Number.isInteger(units) || units < 0 || units > MAX_TRANSACTION_COMPUTE_UNITS) {
+    throw new Error(`retry: computeUnits must be an integer from 0 to ${MAX_TRANSACTION_COMPUTE_UNITS.toLocaleString("en-US")} (Solana's limit per transaction), got ${units}`);
+  }
+  return units;
+}
+
+/**
+ * Turns a failed transaction into a sentence: the Anchor error, the compute budget, the heap, or the raw error.
+ * `receiver` is the message's receiver program, named when it is not deployed.
+ */
+export function describeFailure(err: unknown, logs: string[], used: number, limit: number, receiver?: PublicKey): string {
   const anchorLine = logs.find((line) => line.includes("AnchorError"));
-  if (anchorLine) return anchorLine.replace(/^Program log: /, "");
+  if (anchorLine) {
+    const message = anchorLine.replace(/^Program log: /, "");
+    const account = /caused by account: (\w+)/.exec(message)?.[1];
+    // The first `failed:` line is the innermost program: the receiver, not the OffRamp that called it.
+    const program = logs.find((line) => /^Program \w+ failed: /.test(line))?.split(" ")[1];
+    const hint = anchorHint(message, account, program);
+    return hint ? `${message} ${hint}` : message;
+  }
   if (/exceeded CUs meter|ComputationalBudgetExceeded/.test(logs.join("\n") + JSON.stringify(err))) {
     return `compute budget exceeded: used ${used} of ${limit} compute units; raise computeUnits`;
+  }
+  if (/UnsupportedProgramId/.test(JSON.stringify(err))) {
+    // The OffRamp could not CPI into the receiver: no program is deployed at that address, or it is not executable.
+    const program = receiver ? `the receiver program ${receiver.toBase58()}` : "the receiver program";
+    return `${program} is not deployed or not executable (${JSON.stringify(err)}); deploy it with svm.deployProgram, then retry`;
   }
   const outOfMemory = logs.findIndex((line) => line.includes("memory allocation failed, out of memory"));
   if (outOfMemory !== -1) {
@@ -138,4 +165,17 @@ export function describeFailure(err: unknown, logs: string[], used: number, limi
   }
   const lastLog = logs.filter((line) => line.startsWith("Program log:")).at(-1);
   return `${JSON.stringify(err)}${lastLog ? ` (${lastLog.replace(/^Program log: /, "")})` : ""}`;
+}
+
+/** Guidance for the Anchor errors a receiver returns when the message's accounts do not fit it. */
+function anchorHint(message: string, account?: string, program?: string): string | undefined {
+  if (message.includes("AccountNotEnoughKeys")) {
+    return `${program ?? "The receiver"} expects an account (${account ?? "unknown"}) that is not in the message's accounts: add it to receiverAccounts, in the order the receiver expects.`;
+  }
+  if (message.includes("AccountNotInitialized")) {
+    return `The account ${account ?? "the receiver reads"} has not been created: initialise the receiver (or, for an allowlist, approve the sender), then retry.`;
+  }
+  if (message.includes("ConstraintSeeds")) {
+    return `The account ${account ?? "passed"} is not the address ${program ?? "the receiver"} derives for this message: check the account order and the sender.`;
+  }
 }
