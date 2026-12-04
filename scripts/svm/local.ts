@@ -28,8 +28,8 @@ import {
   pda,
   selectorSeed,
 } from "./constants.ts";
-import { checkDeliverOptions, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
-import { checkRetryComputeUnits, startSvmLocal16 } from "./local16.ts";
+import { checkDeliverOptions, checkRetryComputeUnits, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
+import { startSvmLocal16 } from "./local16.ts";
 import { CCIP_PROGRAMS, deployCcipPrograms } from "./programs.ts";
 import { resolveAccounts } from "./resolver.ts";
 import { SvmRuntime } from "./runtime.ts";
@@ -188,6 +188,8 @@ export async function startSvmLocal(options: StartOptions = {}): Promise<SvmLoca
 interface Delivered20 {
   encodedMessage: Buffer;
   verifierResults: Buffer;
+  /** For the failure reason. Undefined for a token-only message. */
+  receiver: PublicKey | undefined;
   /** Compute-unit limit of the first attempt, the default for a retry. */
   computeUnits: number;
 }
@@ -303,7 +305,7 @@ class Local implements SvmLocal {
     const id = "0x" + messageId(encodedMessage).toString("hex");
     const verifierResults = signVerifierResults(messageId(encodedMessage), sortedCommittee(COMMITTEE_SIZE), COMMITTEE_THRESHOLD);
 
-    const record: Delivered20 = { encodedMessage, verifierResults, computeUnits };
+    const record: Delivered20 = { encodedMessage, verifierResults, receiver: options.receiverProgram, computeUnits };
     this.delivered.set(id, record);
     return this.runExecution(id, record, computeUnits);
   }
@@ -365,7 +367,7 @@ class Local implements SvmLocal {
       state: outcome.err === null ? "Success" : "Failure",
       computeUnitsUsed: outcome.computeUnitsUsed,
       logs: outcome.logs,
-      ...(outcome.err === null ? {} : { error: describeFailure(outcome.err, outcome.logs, outcome.computeUnitsUsed, computeUnits) }),
+      ...(outcome.err === null ? {} : { error: describeFailure(outcome.err, outcome.logs, outcome.computeUnitsUsed, computeUnits, record.receiver) }),
     };
   }
 

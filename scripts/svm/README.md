@@ -261,7 +261,7 @@ await router.setSvmLane(lane);
 
 const sent = await svm.send({ sender: wallet, receiver: evmReceiver, data: Buffer.from("hi"), gasLimit: 500_000n });
 const [result] = await routeFromSvm(svm, lane, sent);      // also: an array of messages, or a Solana transaction signature
-// result: { messageId, state: "Success" | "Failure", error?, evmTransactionHash, receipt }
+// result: { messageId, state: "Success" | "Failure", gasLimit, gasUsed?, error?, evmTransactionHash, receipt }
 ```
 
 `routeFromSvm(svm, lane, messages)` checks every message before it executes any: the destination must be the local EVM
@@ -283,6 +283,8 @@ reason, so fix the receiver and call `routeFromSvm` again with the same message.
 - **`error`.** The lane keeps 132 bytes of a failure's revert data, as the OffRamp does, which cuts off a receiver's
   reason. `routeFromSvm` therefore runs the receiver's call again (without tokens) to read it, and reports for example
   `receiver reverted: SvmMessageReceiver: told to revert`; other lane errors come as `InsufficientEscrow(token, held, needed)`.
+  A receiver that reverts with no data, which is what running out of gas looks like, is reported as such with the
+  message's `gasLimit`. On a success, `gasUsed` is the gas the receiver used, from the router's `MsgExecuted` event.
 
 ### routeAll
 
@@ -320,6 +322,48 @@ for the Solana ones. A `Failure` is a delivery too and is not retried.
 
 `test/smoke/svm/RouteFromSvm.test.ts` plays a ping-pong this way: `SvmPingPong` (`src/test/ccip/`) sends `count + 1` to
 the example receiver program on every message from Solana until `maxCount`, and the hook replies from a wallet.
+
+## When a message fails
+
+A message that fails returns `state: "Failure"` and an `error` that says what happened, and nothing else changes on
+Solana: a failed transaction rolls back. `FailureTable.test.ts` runs every Solana row below on both versions.
+
+| What went wrong | Where it fails | Error you see | Fix |
+| --- | --- | --- | --- |
+| Receiver program not deployed (or the address is not executable) | OffRamp, before the receiver runs | `the receiver program <address> is not deployed or not executable (...UnsupportedProgramId...); deploy it...` | `svm.deployProgram(path, id)`, then retry |
+| An account the receiver expects is not in `receiverAccounts` | Receiver | `AnchorError ... AccountNotEnoughKeys` (3005), naming the receiver and the account | Add the account, in the receiver's order |
+| Receiver not initialised, or an account it reads does not exist | Receiver | `AnchorError ... AccountNotInitialized` (3012), naming the account | Initialise the receiver (or create the account), then retry |
+| Sender not on the receiver's allowlist (`example_ccip_receiver`) | Receiver | `AccountNotInitialized` (3012) when the sender's approved-sender account is missing, `ConstraintSeeds` (2006) when the message carries another account | `approve_sender` for the sender, then retry |
+| Receiver rejects the message | Receiver | The receiver's own error, for example `RejectAll` (6000) | Fix the receiver's state or logic, then retry |
+| Too few compute units | OffRamp or receiver | `compute budget exceeded: used N of M compute units` | Retry with `{ computeUnits }` |
+| Receiver's token account missing (1.6) | OffRamp | `AccountNotInitialized` | `svm.createTokenAccount(mint, wallet)`; on 2.0 the OffRamp creates it |
+| More than 14 receiver accounts (1.6) | OffRamp, before the receiver runs | `<OffRamp> ran out of heap` | Send fewer accounts; see "Receiver account limits (1.6)" |
+| EVM receiver reverts (Solana to EVM) | `routeFromSvm` | `receiver reverted: <reason>` | Fix the receiver, route the same message again |
+| EVM receiver runs out of gas (Solana to EVM) | `routeFromSvm` | `receiver ran out of gas or reverted without data (gas limit N)` | Send again with a higher `gasLimit` |
+
+### Retry
+
+Fix the cause, then run the same message again: nothing is signed again and the message id stays.
+
+```ts
+const failed = await svm.deliver({ receiverProgram, receiverAccounts, data: "hi" });  // state: "Failure"
+// ...deploy or initialise the receiver, approve the sender...
+const retried = await svm.retry(failed.messageId);                    // or { computeUnits: 400_000 }
+
+const [routed] = await routeToSvm(svm, receipt);                     // a message from Solidity
+await retryToSvm(svm, routed.evmMessageId);                           // by the id ccipSend returned
+```
+
+- **2.0** runs `execute_v2` again: the OffRamp stores only successes, so a failed message is still executable, by anyone.
+- **1.6** runs `manually_execute`, the OffRamp's retry path for any signer. It is allowed once
+  `enable_manual_execution_after` has passed since the commit; the Surfnet clock does not follow wall time, so `retry`
+  moves it just past that point. Calling `deliver` again instead would commit the next sequence number: a different
+  message, and a second execution once both succeed.
+- `computeUnits` sets the retry transaction's limit (default: the first attempt's; at most Solana's 1,400,000). The
+  message's own `computeUnits` stay as signed.
+- A message that already succeeded is not executed again: the result is `Success` with `alreadyExecuted: true`.
+- `routeAll` never retries a failure; retry it yourself once it is fixed.
+- Solana -> EVM: call `routeFromSvm` again with the same message (see "Routing both ways").
 
 ## Timing
 
