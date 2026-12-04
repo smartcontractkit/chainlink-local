@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -107,5 +109,100 @@ describe("resolveArtifacts", () => {
 
     mock.method(globalThis, "fetch", async () => new Response(Buffer.from("not the real tarball")));
     await assert.rejects(resolveArtifacts({ cacheDir }), /Digest mismatch/);
+  });
+  it("names version, URL, cause and every remedy when the network fails", async () => {
+    mock.method(globalThis, "fetch", async () => {
+      throw new TypeError("fetch failed", { cause: new Error("getaddrinfo ENOTFOUND github.com") });
+    });
+
+    await assert.rejects(resolveArtifacts({ cacheDir }), (error: Error) => {
+      assert.ok(error.message.includes(BUNDLES["2.0"].release));
+      assert.ok(error.message.includes(BUNDLES["2.0"].url));
+      assert.match(error.message, /fetch failed \(getaddrinfo ENOTFOUND github\.com\)/);
+      for (const remedy of [ENV_ARTIFACTS, ENV_ARTIFACTS_1_6, ENV_OFFLINE, "NODE_USE_ENV_PROXY=1", "HTTPS_PROXY"]) {
+        assert.ok(error.message.includes(remedy), `missing ${remedy}`);
+      }
+      return true;
+    });
+    assert.deepEqual(fs.readdirSync(cacheDir), []);
+  });
+
+  it("reports a non-2xx answer with its status and the same remedies, naming the 1.6 override for 1.6", async () => {
+    mock.method(globalThis, "fetch", async () => new Response("nope", { status: 404, statusText: "Not Found" }));
+
+    await assert.rejects(resolveArtifacts({ cacheDir, ccipVersion: "1.6" }), (error: Error) => {
+      assert.ok(error.message.includes(BUNDLES["1.6"].url));
+      assert.match(error.message, /HTTP 404 Not Found/);
+      assert.match(error.message, new RegExp(`set ${ENV_ARTIFACTS_1_6} to the extracted directory`));
+      assert.ok(error.message.includes("NODE_USE_ENV_PROXY=1"));
+      return true;
+    });
+  });
+
+  it("gives fetch a 120 s timeout signal", async () => {
+    const fetchMock = mock.method(globalThis, "fetch", async (_url: unknown, init?: RequestInit) => {
+      assert.ok(init?.signal instanceof AbortSignal);
+      return new Response("nope", { status: 500 });
+    });
+    await assert.rejects(resolveArtifacts({ cacheDir }), /HTTP 500/);
+    assert.equal(fetchMock.mock.callCount(), 1);
+  });
+
+  it("keeps a complete bundle another process installed while this one downloaded", async () => {
+    // A real, tiny bundle whose digest is swapped in for the pin, so the whole download -> extract path runs.
+    const src = path.join(cacheDir, "src");
+    fs.mkdirSync(path.join(src, "target", "deploy"), { recursive: true });
+    fs.mkdirSync(path.join(src, "target", "idl"), { recursive: true });
+    const tarballPath = path.join(cacheDir, "artifacts.tar.gz");
+    execFileSync("tar", ["-czf", tarballPath, "-C", src, "target"]);
+    const tarball = fs.readFileSync(tarballPath);
+    const pinned = BUNDLES["2.0"] as { sha256: string };
+    const originalDigest = pinned.sha256;
+    pinned.sha256 = createHash("sha256").update(tarball).digest("hex");
+
+    const cache = path.join(cacheDir, "cache");
+    const bundleDir = path.join(cache, "contracts-v2.1.0");
+    mock.method(globalThis, "fetch", async () => {
+      // The "other process" finishes first and is already using its bundle.
+      fs.mkdirSync(path.join(bundleDir, "target", "deploy"), { recursive: true });
+      fs.mkdirSync(path.join(bundleDir, "target", "idl"), { recursive: true });
+      fs.writeFileSync(path.join(bundleDir, "in-use"), "x");
+      return new Response(tarball);
+    });
+
+    try {
+      assert.equal(await resolveArtifacts({ cacheDir: cache }), bundleDir);
+      assert.ok(fs.existsSync(path.join(bundleDir, "in-use")), "the existing bundle was deleted");
+      assert.deepEqual(fs.readdirSync(cache), ["contracts-v2.1.0"], "staging copy left behind");
+    } finally {
+      pinned.sha256 = originalDigest;
+    }
+  });
+
+  it("replaces an incomplete leftover in the cache with the fresh download", async () => {
+    const src = path.join(cacheDir, "src");
+    fs.mkdirSync(path.join(src, "target", "deploy"), { recursive: true });
+    fs.mkdirSync(path.join(src, "target", "idl"), { recursive: true });
+    fs.writeFileSync(path.join(src, "target", "deploy", "fresh"), "x");
+    const tarballPath = path.join(cacheDir, "artifacts.tar.gz");
+    execFileSync("tar", ["-czf", tarballPath, "-C", src, "target"]);
+    const tarball = fs.readFileSync(tarballPath);
+    const pinned = BUNDLES["2.0"] as { sha256: string };
+    const originalDigest = pinned.sha256;
+    pinned.sha256 = createHash("sha256").update(tarball).digest("hex");
+
+    const cache = path.join(cacheDir, "cache");
+    const bundleDir = path.join(cache, "contracts-v2.1.0");
+    // An interrupted copy: the folder exists but is not a bundle (no target/idl).
+    fs.mkdirSync(path.join(bundleDir, "target", "deploy"), { recursive: true });
+    mock.method(globalThis, "fetch", async () => new Response(tarball));
+
+    try {
+      assert.equal(await resolveArtifacts({ cacheDir: cache }), bundleDir);
+      assert.ok(fs.existsSync(path.join(bundleDir, "target", "deploy", "fresh")), "the leftover was not replaced");
+      assert.deepEqual(fs.readdirSync(cache), ["contracts-v2.1.0"], "staging copy left behind");
+    } finally {
+      pinned.sha256 = originalDigest;
+    }
   });
 });

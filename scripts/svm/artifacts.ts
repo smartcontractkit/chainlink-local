@@ -62,6 +62,30 @@ function isBundle(dir: string): boolean {
   );
 }
 
+const DOWNLOAD_TIMEOUT_MS = 120_000;
+
+/** Fetches the pinned tarball. Any network failure or non-2xx answer becomes an error that names the remedies. */
+async function download(bundle: { release: string; url: string }, envName: string): Promise<Buffer> {
+  let cause: string;
+  try {
+    const response = await fetch(bundle.url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+    if (response.ok) return Buffer.from(await response.arrayBuffer());
+    cause = `HTTP ${response.status} ${response.statusText}`.trim();
+  } catch (error) {
+    const inner = error instanceof Error && error.cause instanceof Error ? error.cause.message : undefined;
+    const outer = error instanceof Error ? error.message : String(error);
+    cause = inner ? `${outer} (${inner})` : outer;
+  }
+  throw new Error(
+    `Could not download the CCIP Solana programs ${bundle.release} from ${bundle.url}: ${cause}.\n` +
+      `Either:\n` +
+      `  - download and extract that file yourself and set ${envName} to the extracted directory ` +
+      `(the one that holds "target"); CHAINLINK_LOCAL_SVM_ARTIFACTS is for 2.0 and CHAINLINK_LOCAL_SVM_ARTIFACTS_1_6 for 1.6;\n` +
+      `  - set ${ENV_OFFLINE}=1 to forbid downloads and get this instruction without waiting;\n` +
+      `  - behind a proxy, run Node 22.21+ with NODE_USE_ENV_PROXY=1 and HTTPS_PROXY=http://host:port.`,
+  );
+}
+
 /**
  * Returns the directory that contains `target/deploy` and `target/idl`, downloading and verifying
  * the pinned bundle on first use.
@@ -93,14 +117,7 @@ export async function resolveArtifacts(options: ResolveOptions = {}): Promise<st
     );
   }
 
-  const response = await fetch(bundle.url);
-  if (!response.ok) {
-    throw new Error(
-      `Downloading ${bundle.url} failed with HTTP ${response.status}. ` +
-        `Check your network, or set ${envName} to an already-extracted bundle.`,
-    );
-  }
-  const tarball = Buffer.from(await response.arrayBuffer());
+  const tarball = await download(bundle, envName);
   const digest = createHash("sha256").update(tarball).digest("hex");
   if (digest !== bundle.sha256) {
     throw new Error(
@@ -123,8 +140,19 @@ export async function resolveArtifacts(options: ResolveOptions = {}): Promise<st
     if (!isBundle(extracted)) {
       throw new Error(`${bundle.url} did not contain target/deploy and target/idl.`);
     }
-    fs.rmSync(bundleDir, { recursive: true, force: true });
-    fs.renameSync(extracted, bundleDir);
+    // Never delete a bundle that is already there: another process may have just finished the same first run and be
+    // reading it. If it appeared meanwhile, or wins the rename, use it and discard this copy (the staging dir).
+    if (!isBundle(bundleDir)) {
+      try {
+        fs.renameSync(extracted, bundleDir);
+      } catch {
+        // Not a complete bundle, so nothing is reading it: an incomplete leftover (an interrupted copy). Replace it.
+        if (!isBundle(bundleDir)) {
+          fs.rmSync(bundleDir, { recursive: true, force: true });
+          fs.renameSync(extracted, bundleDir);
+        }
+      }
+    }
   } finally {
     fs.rmSync(staging, { recursive: true, force: true });
   }

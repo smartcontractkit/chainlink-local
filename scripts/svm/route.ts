@@ -33,6 +33,9 @@ export interface RouteResult extends DeliverResult {
   evmMessageId: string;
 }
 
+/** What `retryToSvm` returns: `alreadyExecuted: true` when the message had already succeeded and nothing ran. */
+export type RetryToSvmResult = RouteResult & { alreadyExecuted?: boolean };
+
 /**
  * EVM message ids each local Solana chain has received, shared by `routeToSvm` and `routeAll` so `routeAll` never
  * delivers a message a second time. A repeat would really execute twice on 1.6, where every `deliver()` commits the
@@ -52,7 +55,7 @@ function deliveredToSolana(svm: SvmLocal): Map<string, string> {
  * same ids as the delivery, and `alreadyExecuted: true` when the message had already succeeded and nothing ran.
  * Throws for an id `routeToSvm` or `routeAll` did not deliver to this `svm`.
  */
-export async function retryToSvm(svm: SvmLocal, evmMessageId: string, options?: RetryOptions): Promise<RouteResult & { alreadyExecuted?: boolean }> {
+export async function retryToSvm(svm: SvmLocal, evmMessageId: string, options?: RetryOptions): Promise<RetryToSvmResult> {
   const solanaMessageId = deliveredToSolana(svm).get(evmMessageId.toLowerCase());
   if (!solanaMessageId) throw new Error(`retryToSvm: message ${evmMessageId} was not delivered to this SvmLocal by routeToSvm or routeAll`);
   return { ...(await svm.retry(solanaMessageId, options)), evmMessageId };
