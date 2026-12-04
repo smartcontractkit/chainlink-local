@@ -49,6 +49,11 @@ function deliveredToSolana(svm: SvmLocal): Map<string, string> {
   return delivered;
 }
 
+/** Records a delivery made outside `routeToSvm` (fork mode), so `retryToSvm` and `routeAll` know it. */
+export function rememberDeliveredToSolana(svm: SvmLocal, evmMessageId: string, solanaMessageId: string): void {
+  deliveredToSolana(svm).set(evmMessageId.toLowerCase(), solanaMessageId);
+}
+
 /**
  * Executes again a message `routeToSvm` delivered that failed, by the id `ccipSend` returned (`evmMessageId`), with
  * the same message: `svm.retry` for the Solana id it was delivered as. Fix the cause first. The result carries the

@@ -27,6 +27,7 @@ export default defineConfig({
   },
   networks: {
     sepoliaFork: fork(11155111, "ETHEREUM_SEPOLIA_RPC_URL"),
+    ethereumMainnetFork: fork(1, "ETHEREUM_MAINNET_RPC_URL"),
     arbitrumSepoliaFork: fork(421614, "ARBITRUM_SEPOLIA_RPC_URL"),
     fujiFork: fork(43113, "AVALANCHE_FUJI_RPC_URL"),
   },
