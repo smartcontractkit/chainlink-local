@@ -19,6 +19,7 @@
     "scripts/CCIPLocalSimulatorFork.d.ts",
     "scripts/data-streams/**/*.js",
     "dist/svm/**",
+    "scripts/svm/README.md",
     "remappings.txt"
   ],
   "engines": {
