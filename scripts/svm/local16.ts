@@ -249,6 +249,10 @@ class Local16 implements SvmLocal {
     return this.runExecution(messageId, record, computeUnits, false);
   }
 
+  deliverEncoded(): Promise<DeliverResult> {
+    return Promise.reject(new Error("deliverEncoded is not supported on CCIP 1.6"));
+  }
+
   async retry(messageId: string, options: RetryOptions = {}): Promise<RetryResult> {
     const record = this.delivered.get(messageId);
     if (!record) throw new Error(`retry: message ${messageId} was not delivered by this SvmLocal`);

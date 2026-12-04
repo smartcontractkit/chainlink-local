@@ -20,7 +20,7 @@ import {
 } from "@solana/web3.js";
 import anchor from "@anchor-lang/core";
 import { readIdl, resolveArtifacts, type CcipVersion } from "./artifacts.ts";
-import { encodeDestBlob, encodeMessage, encodeTokenTransfer, messageId } from "./codec.ts";
+import { decodeMessage, encodeDestBlob, encodeMessage, encodeTokenTransfer, messageId } from "./codec.ts";
 import {
   EVM_CHAIN_SELECTOR,
   SEEDS,
@@ -28,7 +28,7 @@ import {
   pda,
   selectorSeed,
 } from "./constants.ts";
-import { checkDeliverOptions, checkRetryComputeUnits, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
+import { DEFAULT_COMPUTE_UNITS, checkDeliverOptions, checkRetryComputeUnits, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
 import { startSvmLocal16 } from "./local16.ts";
 import { CCIP_PROGRAMS, deployCcipPrograms } from "./programs.ts";
 import { resolveAccounts } from "./resolver.ts";
@@ -94,6 +94,11 @@ export interface DeliverResult {
   error?: string;
 }
 
+export interface DeliverEncodedOptions {
+  /** Compute-unit limit of the execution transaction. Default 200,000. */
+  computeUnits?: number;
+}
+
 /** What `svm.retry` returns: `alreadyExecuted: true` when the message had already succeeded and nothing ran. */
 export type RetryResult = DeliverResult & { alreadyExecuted?: boolean };
 
@@ -142,6 +147,15 @@ export interface SvmLocal {
   mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey>;
   /** Runs a message through the real OffRamp. Whatever Solana does is returned; only harness misuse throws. */
   deliver(options: DeliverOptions): Promise<DeliverResult>;
+  /**
+   * Runs an already encoded CCIP 2.0 message (`MessageV1`, e.g. the `encodedMessage` of a live OnRamp event) through the
+   * real OffRamp: signs its id (`keccak256(encodedMessage)`) with the local committee and sends `execute_v2`. Nothing in
+   * the message is changed; whatever Solana does is returned, and only an undecodable message throws. It is recorded
+   * like a `deliver`, so `svm.retry(result.messageId)` works. Needs the local committee to be the CommitteeVerifier's
+   * signer for the message's source chain (always true on `startSvmLocal` for the EVM selector and on `startSvmFork`
+   * for the cluster's EVM chain). `computeUnits` is the transaction limit (default 200,000). Throws on CCIP 1.6.
+   */
+  deliverEncoded(encodedMessage: Uint8Array, options?: DeliverEncodedOptions): Promise<DeliverResult>;
   /**
    * Executes again a message `deliver` returned (`messageId`) that failed, with the same message and proofs: nothing
    * is signed again and the id stays. On 2.0 it is `execute_v2` again; on 1.6 it is `manually_execute`, with the
@@ -197,15 +211,25 @@ interface Delivered20 {
   computeUnits: number;
 }
 
-class Local implements SvmLocal {
+/**
+ * What differs between the local chain and a fork of a live cluster. Everything else is the same CCIP 2.0 execution.
+ */
+export interface LaneConfig {
+  /** Chain selector of the Solana chain the OffRamp runs on: the message's destination. */
+  chainSelector: bigint;
+  /** Source chain `deliver` uses when no `sourceChainSelector` is given. */
+  defaultSourceChainSelector: bigint;
+}
+
+const LOCAL_LANE: LaneConfig = { chainSelector: SVM_CHAIN_SELECTOR, defaultSourceChainSelector: EVM_CHAIN_SELECTOR };
+
+/** Not exported from the package index: `startSvmLocal` and `startSvmFork` construct it. */
+export class Local implements SvmLocal {
   readonly ccipVersion = "2.0" as const;
   readonly connection: Connection;
   readonly payer: Keypair;
-  readonly ccip = {
-    router: new PublicKey(CCIP_PROGRAMS.ccip_router),
-    offRamp: new PublicKey(CCIP_PROGRAMS.ccip_offramp),
-    chainSelector: SVM_CHAIN_SELECTOR,
-  };
+  readonly ccip: { router: PublicKey; offRamp: PublicKey; chainSelector: bigint };
+  private readonly lane: LaneConfig;
   private nextMessageNumber = 1n;
   /** Per Solana message id. */
   private readonly delivered = new Map<string, Delivered20>();
@@ -214,11 +238,24 @@ class Local implements SvmLocal {
   private readonly runtime: SvmRuntime;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly offRamp: any;
-  private readonly tokens: TokenSupport;
-  private readonly sender: Sender20;
+  private readonly tokens: TokenSupport | undefined;
+  private readonly sender: Sender20 | undefined;
   private readonly offRampIdl: { instructions: { name: string; discriminator: number[] }[] };
 
-  constructor(runtime: SvmRuntime, bundleDir: string, programs: ReturnType<typeof loadPrograms>, tokens: TokenSupport, sender: Sender20) {
+  constructor(
+    runtime: SvmRuntime,
+    bundleDir: string,
+    programs: ReturnType<typeof loadPrograms>,
+    tokens: TokenSupport | undefined,
+    sender: Sender20 | undefined,
+    lane: LaneConfig = LOCAL_LANE,
+  ) {
+    this.lane = lane;
+    this.ccip = {
+      router: new PublicKey(CCIP_PROGRAMS.ccip_router),
+      offRamp: new PublicKey(CCIP_PROGRAMS.ccip_offramp),
+      chainSelector: lane.chainSelector,
+    };
     this.runtime = runtime;
     this.offRamp = programs.offRamp;
     this.tokens = tokens;
@@ -235,36 +272,47 @@ class Local implements SvmLocal {
     await this.runtime.setProgramAuthority(id, this.payer.publicKey);
   }
 
+  /** Tokens and sending set up local-only state (pools, FeeQuoter prices, the Router's EVM destination) that a fork leaves to the live programs. */
+  private localTokens(): TokenSupport {
+    if (!this.tokens) throw new Error("tokens are not supported on a fork: the live programs own the token and lane configuration");
+    return this.tokens;
+  }
+
+  private localSender(): Sender20 {
+    if (!this.sender) throw new Error("send is not supported on a fork: the live programs own the lane configuration");
+    return this.sender;
+  }
+
   createBurnMintToken(options?: { decimals?: number }): Promise<BurnMintToken> {
-    return this.tokens.createBurnMintToken(options);
+    return this.localTokens().createBurnMintToken(options);
   }
 
   linkToken(token: { mint: PublicKey }, options: LinkTokenOptions): Promise<void> {
-    return this.tokens.linkToken(token, options);
+    return this.localTokens().linkToken(token, options);
   }
 
   linkedMint(evmToken: string): PublicKey | undefined {
-    return this.tokens.linkedMint(evmToken);
+    return this.localTokens().linkedMint(evmToken);
   }
 
   createTokenAccount(mint: PublicKey, owner: PublicKey): Promise<PublicKey> {
-    return this.tokens.createTokenAccount(mint, owner);
+    return this.localTokens().createTokenAccount(mint, owner);
   }
 
   tokenBalance(mint: PublicKey, owner: PublicKey): Promise<bigint> {
-    return this.tokens.tokenBalance(mint, owner);
+    return this.localTokens().tokenBalance(mint, owner);
   }
 
   mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey> {
-    return this.tokens.mintTokens(mint, owner, amount);
+    return this.localTokens().mintTokens(mint, owner, amount);
   }
 
   send(options: SvmSendOptions): Promise<SvmSentMessage> {
-    return this.sender.send(options);
+    return this.localSender().send(options);
   }
 
   sentMessages(options?: SentMessagesOptions): Promise<SvmSentMessage[]> {
-    return this.sender.sentMessages(options);
+    return this.localSender().sentMessages(options);
   }
 
   sendAndConfirm(transaction: Transaction, signers: Keypair[] = []): Promise<string> {
@@ -277,14 +325,14 @@ class Local implements SvmLocal {
 
   async deliver(options: DeliverOptions): Promise<DeliverResult> {
     const { computeUnits, receiverAccounts, receiverWritableBitmap, data } = checkDeliverOptions(options);
-    const token = options.token ? this.tokens.resolve(options.token) : undefined;
-    const sourceChainSelector = options.sourceChainSelector ?? EVM_CHAIN_SELECTOR;
+    const token = options.token ? this.localTokens().resolve(options.token) : undefined;
+    const sourceChainSelector = options.sourceChainSelector ?? this.lane.defaultSourceChainSelector;
     const onRampAddress = await this.laneOnRamp(sourceChainSelector, options.onRampAddress);
 
     const messageNumber = options.messageNumber ?? this.nextMessageNumber++;
     const encodedMessage = encodeMessage({
       sourceChainSelector,
-      destChainSelector: SVM_CHAIN_SELECTOR,
+      destChainSelector: this.ccip.chainSelector,
       messageNumber,
       executionGasLimit: computeUnits,
       ccipReceiveGasLimit: options.receiverProgram ? computeUnits : 0,
@@ -305,10 +353,30 @@ class Local implements SvmLocal {
       }),
       data,
     });
+    return this.signAndRun(encodedMessage, options.receiverProgram, computeUnits);
+  }
+
+  async deliverEncoded(encodedMessage: Uint8Array, options: DeliverEncodedOptions = {}): Promise<DeliverResult> {
+    const computeUnits = options.computeUnits ?? DEFAULT_COMPUTE_UNITS;
+    if (!Number.isInteger(computeUnits) || computeUnits < 0) {
+      throw new Error(`deliverEncoded: computeUnits must be a non-negative integer, got ${computeUnits}`);
+    }
+    let receiverBytes: Uint8Array;
+    try {
+      receiverBytes = decodeMessage(encodedMessage).receiver;
+    } catch (error) {
+      throw new Error(`deliverEncoded: not a CCIP 2.0 MessageV1: ${(error as Error).message}`);
+    }
+    // A zero receiver is a token-only message; any other length is left to the OffRamp to reject.
+    const receiver = receiverBytes.length === 32 && receiverBytes.some((byte) => byte !== 0) ? new PublicKey(receiverBytes) : undefined;
+    return this.signAndRun(Buffer.from(encodedMessage), receiver, computeUnits);
+  }
+
+  /** Signs the message id with the local committee, records the message for `retry` and executes it. */
+  private async signAndRun(encodedMessage: Buffer, receiver: PublicKey | undefined, computeUnits: number): Promise<DeliverResult> {
     const id = "0x" + messageId(encodedMessage).toString("hex");
     const verifierResults = signVerifierResults(messageId(encodedMessage), sortedCommittee(COMMITTEE_SIZE), COMMITTEE_THRESHOLD);
-
-    const record: Delivered20 = { encodedMessage, verifierResults, receiver: options.receiverProgram, computeUnits };
+    const record: Delivered20 = { encodedMessage, verifierResults, receiver, computeUnits };
     this.delivered.set(id, record);
     return this.runExecution(id, record, computeUnits);
   }
@@ -386,7 +454,7 @@ class Local implements SvmLocal {
     if (!accepted) {
       const state = await this.offRamp.account.sourceChain.fetchNullable(sourceChain, "confirmed");
       if (!state) {
-        throw new Error(`deliver: source chain ${sourceChainSelector} is not configured; only ${EVM_CHAIN_SELECTOR} is`);
+        throw new Error(`deliver: source chain ${sourceChainSelector} is not configured; only ${this.lane.defaultSourceChainSelector} is`);
       }
       const [entry] = state.config.onRamps as { bytes: number[]; len: number }[];
       accepted = Buffer.from(entry.bytes.slice(0, entry.len));
