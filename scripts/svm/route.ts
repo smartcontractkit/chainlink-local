@@ -6,7 +6,7 @@ import { Interface, ZeroAddress, getAddress, getBytes, hexlify, type Contract, t
 import { PublicKey } from "@solana/web3.js";
 import { EVM_CHAIN_SELECTOR, SVM_CHAIN_SELECTOR } from "./constants.ts";
 import type { CcipVersion } from "./artifacts.ts";
-import type { DeliverResult, SvmLocal } from "./local.ts";
+import type { DeliverResult, RetryOptions, SvmLocal } from "./local.ts";
 import type { SvmSentMessage } from "./send.ts";
 import type { DeliverToken } from "./tokens.ts";
 
@@ -38,11 +38,24 @@ export interface RouteResult extends DeliverResult {
  * delivers a message a second time. A repeat would really execute twice on 1.6, where every `deliver()` commits the
  * next sequence number.
  */
-const deliveredToSolanaBySvm = new WeakMap<SvmLocal, Set<string>>();
-function deliveredToSolana(svm: SvmLocal): Set<string> {
+const deliveredToSolanaBySvm = new WeakMap<SvmLocal, Map<string, string>>();
+/** Lower-cased EVM message id to the Solana message id it was delivered as. */
+function deliveredToSolana(svm: SvmLocal): Map<string, string> {
   let delivered = deliveredToSolanaBySvm.get(svm);
-  if (!delivered) deliveredToSolanaBySvm.set(svm, (delivered = new Set()));
+  if (!delivered) deliveredToSolanaBySvm.set(svm, (delivered = new Map()));
   return delivered;
+}
+
+/**
+ * Executes again a message `routeToSvm` delivered that failed, by the id `ccipSend` returned (`evmMessageId`), with
+ * the same message: `svm.retry` for the Solana id it was delivered as. Fix the cause first. The result carries the
+ * same ids as the delivery, and `alreadyExecuted: true` when the message had already succeeded and nothing ran.
+ * Throws for an id `routeToSvm` or `routeAll` did not deliver to this `svm`.
+ */
+export async function retryToSvm(svm: SvmLocal, evmMessageId: string, options?: RetryOptions): Promise<RouteResult & { alreadyExecuted?: boolean }> {
+  const solanaMessageId = deliveredToSolana(svm).get(evmMessageId.toLowerCase());
+  if (!solanaMessageId) throw new Error(`retryToSvm: message ${evmMessageId} was not delivered to this SvmLocal by routeToSvm or routeAll`);
+  return { ...(await svm.retry(solanaMessageId, options)), evmMessageId };
 }
 
 /**
@@ -104,7 +117,7 @@ export async function routeToSvm(svm: SvmLocal, receipt: EvmReceiptLike): Promis
     const result = await svm.deliver(
       tokenOnly ? { ...common, token } : { ...common, ...message, ...(token && { token }) },
     );
-    deliveredToSolana(svm).add((event.messageId as string).toLowerCase());
+    deliveredToSolana(svm).set((event.messageId as string).toLowerCase(), result.messageId);
     results.push({ ...result, evmMessageId: event.messageId as string });
   }
   return results;
@@ -137,6 +150,7 @@ const LANE_EXECUTE = new Interface([
   "function execute((bytes32 messageId, uint64 sourceChainSelector, uint64 sequenceNumber, bytes sender, address receiver, bytes data, uint256 gasLimit, bytes4 finality, bytes sourcePoolAddress, address destToken, uint256 amount, bytes extraData) message) returns (bool success, bytes retData)",
   "event SvmMessageExecuted(bytes32 indexed messageId, uint64 indexed sourceChainSelector, address indexed receiver, bool success, bytes retData)",
   "error ReceiverError(bytes err)",
+  "event MsgExecuted(bool success, bytes retData, uint256 gasUsed)",
   "error InsufficientEscrow(address token, uint256 held, uint256 needed)",
   "error InvalidRemoteChainDecimals(bytes sourcePoolData)",
   "error OverflowDetected(uint8 remoteDecimals, uint8 localDecimals, uint256 remoteAmount)",
@@ -156,7 +170,14 @@ export interface RouteFromSvmResult {
   /** The Solana message id. */
   messageId: string;
   state: "Success" | "Failure";
-  /** For a Failure: the decoded revert data, e.g. the receiver's revert reason. */
+  /** The gas limit the message asked for the receiver. */
+  gasLimit: bigint;
+  /** Gas the receiver used, from the router's `MsgExecuted` event. Only for a Success. */
+  gasUsed?: bigint;
+  /**
+   * For a Failure: the decoded revert data, e.g. the receiver's revert reason. A receiver that reverts with no data
+   * (what running out of gas looks like) says so and names `gasLimit`.
+   */
   error?: string;
   evmTransactionHash: string;
   receipt: ContractTransactionReceipt;
@@ -192,6 +213,16 @@ function decodeRevert(data: string): string {
   return `reverted with ${data}`;
 }
 
+/** True for `ReceiverError("")`: the receiver reverted with no data, as an out-of-gas call does. */
+function isEmptyReceiverError(laneRetData: string): boolean {
+  try {
+    const error = LANE_EXECUTE.parseError(laneRetData);
+    return error?.name === "ReceiverError" && error.args[0] === "0x";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Why a failed execution failed. For a receiver failure the lane's `retData` is `ReceiverError(receiver's revert data)`
  * cut to `Internal.MAX_RET_BYTES` (132 bytes), which loses the reason. The attempt was rolled back, so the receiver's call
@@ -203,6 +234,12 @@ async function failureReason(
   message: { messageId: string; sourceChainSelector: bigint; sender: string; data: string; receiver: string; gasLimit: bigint },
   laneRetData: string,
 ): Promise<string> {
+  if (isEmptyReceiverError(laneRetData)) {
+    return (
+      `receiver ran out of gas or reverted without data (gas limit ${message.gasLimit}); ` +
+      `raise the gas limit of the send (extraArgs gasLimit) if it ran out of gas`
+    );
+  }
   if (!laneRetData.startsWith(LANE_EXECUTE.getError("ReceiverError")!.selector)) return decodeRevert(laneRetData);
   const call = CCIP_RECEIVE.encodeFunctionData("ccipReceive", [
     { messageId: message.messageId, sourceChainSelector: message.sourceChainSelector, sender: message.sender, data: message.data, destTokenAmounts: [] },
@@ -277,9 +314,17 @@ export async function routeFromSvm(
     })[0];
     if (!executed) throw new Error(`routeFromSvm: transaction ${receipt.hash} emitted no SvmMessageExecuted event`);
     const success = executed.success as boolean;
+    const gasUsed = success
+      ? receipt.logs.flatMap((log) => {
+          const parsed = log.address === router ? LANE_EXECUTE.parseLog({ topics: [...log.topics], data: log.data }) : null;
+          return parsed?.name === "MsgExecuted" ? [parsed.args.gasUsed as bigint] : [];
+        })[0]
+      : undefined;
     results.push({
       messageId: message.messageId,
       state: success ? "Success" : "Failure",
+      gasLimit: message.gasLimit,
+      ...(gasUsed !== undefined && { gasUsed }),
       ...(!success && { error: await failureReason(laneProvider(lane, "routeFromSvm"), router, struct, executed.retData as string) }),
       evmTransactionHash: receipt.hash,
       receipt,

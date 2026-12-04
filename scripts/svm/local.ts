@@ -29,7 +29,7 @@ import {
   selectorSeed,
 } from "./constants.ts";
 import { checkDeliverOptions, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
-import { startSvmLocal16 } from "./local16.ts";
+import { checkRetryComputeUnits, startSvmLocal16 } from "./local16.ts";
 import { CCIP_PROGRAMS, deployCcipPrograms } from "./programs.ts";
 import { resolveAccounts } from "./resolver.ts";
 import { SvmRuntime } from "./runtime.ts";
@@ -94,6 +94,14 @@ export interface DeliverResult {
   error?: string;
 }
 
+export interface RetryOptions {
+  /**
+   * Compute-unit limit of the retry transaction, up to Solana's 1,400,000 (more throws). Default: the limit the
+   * first attempt used. It does not change the message: its `computeUnits` stay as signed and keep its id.
+   */
+  computeUnits?: number;
+}
+
 export interface StartOptions {
   /**
    * Which CCIP lane the local Solana chain runs. "2.0" (default) deploys the CCIP 2.0 programs and delivers
@@ -132,6 +140,14 @@ export interface SvmLocal {
   /** Runs a message through the real OffRamp. Whatever Solana does is returned; only harness misuse throws. */
   deliver(options: DeliverOptions): Promise<DeliverResult>;
   /**
+   * Executes again a message `deliver` returned (`messageId`) that failed, with the same message and proofs: nothing
+   * is signed again and the id stays. On 2.0 it is `execute_v2` again; on 1.6 it is `manually_execute`, with the
+   * Surfnet clock moved past `enable_manual_execution_after` as the time a user would wait. Fix the cause first
+   * (receiver state, a deployed program, `options.computeUnits`). A message that already succeeded is not executed
+   * again: the result is `Success` with `alreadyExecuted: true`. Throws for an id this `SvmLocal` did not deliver.
+   */
+  retry(messageId: string, options?: RetryOptions): Promise<DeliverResult & { alreadyExecuted?: boolean }>;
+  /**
    * Sends a message to an EVM address through the real Router (`ccip_send` on 1.6, `ccip_send_v2` on 2.0), paid in
    * native SOL, and returns it as the Router emitted it. Throws on misuse (an unlinked mint) and when the
    * transaction fails.
@@ -168,6 +184,14 @@ export async function startSvmLocal(options: StartOptions = {}): Promise<SvmLoca
   }
 }
 
+/** What `retry` needs to run a delivered message again: it is signed once and never changes. */
+interface Delivered20 {
+  encodedMessage: Buffer;
+  verifierResults: Buffer;
+  /** Compute-unit limit of the first attempt, the default for a retry. */
+  computeUnits: number;
+}
+
 class Local implements SvmLocal {
   readonly ccipVersion = "2.0" as const;
   readonly connection: Connection;
@@ -178,6 +202,8 @@ class Local implements SvmLocal {
     chainSelector: SVM_CHAIN_SELECTOR,
   };
   private nextMessageNumber = 1n;
+  /** Per Solana message id. */
+  private readonly delivered = new Map<string, Delivered20>();
   /** The one onRamp the OffRamp accepts, per source chain selector. */
   private readonly laneOnRamps = new Map<bigint, Buffer>();
   private readonly runtime: SvmRuntime;
@@ -274,9 +300,29 @@ class Local implements SvmLocal {
       }),
       data,
     });
-    const id = messageId(encodedMessage);
-    const verifierResults = signVerifierResults(id, sortedCommittee(COMMITTEE_SIZE), COMMITTEE_THRESHOLD);
+    const id = "0x" + messageId(encodedMessage).toString("hex");
+    const verifierResults = signVerifierResults(messageId(encodedMessage), sortedCommittee(COMMITTEE_SIZE), COMMITTEE_THRESHOLD);
 
+    const record: Delivered20 = { encodedMessage, verifierResults, computeUnits };
+    this.delivered.set(id, record);
+    return this.runExecution(id, record, computeUnits);
+  }
+
+  async retry(messageId: string, options: RetryOptions = {}): Promise<DeliverResult & { alreadyExecuted?: boolean }> {
+    const record = this.delivered.get(messageId);
+    if (!record) throw new Error(`retry: message ${messageId} was not delivered by this SvmLocal`);
+    const computeUnits = checkRetryComputeUnits(options.computeUnits, record.computeUnits);
+    // The OffRamp stores only a success (a failed transaction rolls back), so the state account existing means executed.
+    const state = pda([Buffer.from("message_exec_state"), Buffer.from(messageId.slice(2), "hex")], this.ccip.offRamp);
+    if (await this.connection.getAccountInfo(state, "confirmed")) {
+      return { messageId, state: "Success", computeUnitsUsed: 0, logs: [], alreadyExecuted: true };
+    }
+    return this.runExecution(messageId, record, computeUnits);
+  }
+
+  /** Resolves the accounts for the message as they are now and sends `execute_v2`, with `computeUnits` as the transaction's limit. */
+  private async runExecution(messageId: string, record: Delivered20, computeUnits: number): Promise<DeliverResult> {
+    const { encodedMessage, verifierResults } = record;
     const instructionData = (resolutionMetadata: Uint8Array): Buffer =>
       this.offRamp.coder.instruction.encode("executeV2", {
         params: {
@@ -315,7 +361,7 @@ class Local implements SvmLocal {
 
     const outcome = await sendForOutcome(this.runtime, transaction);
     return {
-      messageId: "0x" + id.toString("hex"),
+      messageId,
       state: outcome.err === null ? "Success" : "Failure",
       computeUnitsUsed: outcome.computeUnitsUsed,
       logs: outcome.logs,

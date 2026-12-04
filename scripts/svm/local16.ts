@@ -10,6 +10,7 @@ import anchor from "@anchor-lang/core";
 import {
   ComputeBudgetProgram,
   PublicKey,
+  SYSVAR_CLOCK_PUBKEY,
   SYSVAR_INSTRUCTIONS_PUBKEY,
   SystemProgram,
   Transaction,
@@ -35,7 +36,7 @@ import { CCIP_PROGRAMS_1_6, deployCcipPrograms } from "./programs.ts";
 import { SvmRuntime } from "./runtime.ts";
 import { Sender16 } from "./send16.ts";
 import type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
-import type { DeliverOptions, DeliverResult, SvmLocal } from "./local.ts";
+import type { DeliverOptions, DeliverResult, RetryOptions, SvmLocal } from "./local.ts";
 import { TokenSupport, encodeDecimals, type BurnMintToken, type LinkTokenOptions } from "./tokens.ts";
 import {
   COMMIT_CONFIG_DIGEST,
@@ -71,6 +72,31 @@ export async function startSvmLocal16(): Promise<SvmLocal> {
   }
 }
 
+/** Solana's per-transaction compute-unit cap. */
+const MAX_TRANSACTION_COMPUTE_UNITS = 1_400_000;
+
+/** The compute-unit limit of a retry: `requested`, else `previous`. Throws above Solana's cap of 1,400,000. */
+export function checkRetryComputeUnits(requested: number | undefined, previous: number): number {
+  const units = requested ?? previous;
+  if (!Number.isInteger(units) || units < 0 || units > MAX_TRANSACTION_COMPUTE_UNITS) {
+    throw new Error(`retry: computeUnits must be an integer from 0 to ${MAX_TRANSACTION_COMPUTE_UNITS.toLocaleString("en-US")} (Solana's limit per transaction), got ${units}`);
+  }
+  return units;
+}
+
+/** What `retry` needs to rebuild the execution of a committed message. */
+interface Delivered16 {
+  message: Message16;
+  root: Buffer;
+  sequenceNumber: bigint;
+  sourceChainSelector: bigint;
+  /** Message accounts, then token accounts: the execute instruction's remaining accounts. */
+  accounts: { pubkey: PublicKey; isWritable: boolean; isSigner: boolean }[];
+  tokenIndexes: Buffer;
+  /** Compute-unit limit of the first attempt, the default for a retry. */
+  computeUnits: number;
+}
+
 class Local16 implements SvmLocal {
   readonly ccipVersion = "1.6" as const;
   readonly connection: Connection;
@@ -84,6 +110,8 @@ class Local16 implements SvmLocal {
   private readonly programs: CcipPrograms16;
   private readonly tokens: TokenSupport;
   private readonly sender: Sender16;
+  /** Per Solana message id, in delivery order. */
+  private readonly delivered = new Map<string, Delivered16>();
   private readonly offRampConfig = pda([Buffer.from(SEEDS.config)], this.ccip.offRamp);
 
   constructor(runtime: SvmRuntime, programs: CcipPrograms16, tokens: TokenSupport, sender: Sender16) {
@@ -217,15 +245,51 @@ class Local16 implements SvmLocal {
     const tokenAccounts = token
       ? this.tokens.accounts16(token, sourceChainSelector).map((account) => ({ ...account, isSigner: false }))
       : [];
-    const execute = await this.programs.offRamp.methods
-      .execute(
-        encodeExecutionReport(message),
-        reportContext(EXECUTION_CONFIG_DIGEST, sequenceNumber),
-        token ? Buffer.from([messageAccounts.length]) : Buffer.alloc(0),
-      )
-      .accounts(this.executeAccounts(sourceChainSelector, root))
-      .remainingAccounts([...messageAccounts, ...tokenAccounts])
-      .instruction();
+    const record: Delivered16 = {
+      message,
+      root,
+      sequenceNumber,
+      sourceChainSelector,
+      accounts: [...messageAccounts, ...tokenAccounts],
+      tokenIndexes: token ? Buffer.from([messageAccounts.length]) : Buffer.alloc(0),
+      computeUnits,
+    };
+    this.delivered.set(messageId, record);
+    return this.runExecution(messageId, record, computeUnits, false);
+  }
+
+  async retry(messageId: string, options: RetryOptions = {}): Promise<DeliverResult & { alreadyExecuted?: boolean }> {
+    const record = this.delivered.get(messageId);
+    if (!record) throw new Error(`retry: message ${messageId} was not delivered by this SvmLocal`);
+    const computeUnits = checkRetryComputeUnits(options.computeUnits, record.computeUnits);
+    const { root, sourceChainSelector } = record;
+    const report = await this.programs.offRamp.account.commitReport.fetch(
+      pda([Buffer.from("commit_report"), selectorSeed(sourceChainSelector), root], this.ccip.offRamp),
+      "confirmed",
+    );
+    // The commit report keeps 2 bits per message of the root: 2 = Success. A failure rolls back to 0.
+    if ((BigInt(report.executionStates.toString()) & 3n) === 2n) {
+      return { messageId, state: "Success", computeUnitsUsed: 0, logs: [], alreadyExecuted: true };
+    }
+    // `manually_execute` needs `enable_manual_execution_after` seconds since the commit, and the Surfnet clock
+    // does not follow wall time, so the clock is moved just past that point, as time passing on a live lane would.
+    const config = await this.programs.offRamp.account.config.fetch(this.offRampConfig, "confirmed");
+    const allowedAt = BigInt(report.timestamp.toString()) + BigInt(config.enableManualExecutionAfter.toString());
+    const clock = await this.connection.getAccountInfo(SYSVAR_CLOCK_PUBKEY, "confirmed");
+    // Clock sysvar layout: u64 slot, i64 epoch_start_timestamp, u64 epoch, u64 leader_schedule_epoch, i64 unix_timestamp.
+    if (clock!.data.readBigInt64LE(32) <= allowedAt) {
+      await this.runtime.timeTravel({ absoluteTimestamp: Number(allowedAt + 1n) * 1000 });
+    }
+    return this.runExecution(messageId, record, computeUnits, true);
+  }
+
+  /** Sends `execute` (the transmitter's first attempt) or `manually_execute` (any signer) for a committed message. */
+  private async runExecution(messageId: string, record: Delivered16, computeUnits: number, manual: boolean): Promise<DeliverResult> {
+    const { message, root, sequenceNumber, sourceChainSelector, accounts, tokenIndexes } = record;
+    const builder = manual
+      ? this.programs.offRamp.methods.manuallyExecute(encodeExecutionReport(message), tokenIndexes)
+      : this.programs.offRamp.methods.execute(encodeExecutionReport(message), reportContext(EXECUTION_CONFIG_DIGEST, sequenceNumber), tokenIndexes);
+    const execute = await builder.accounts(this.executeAccounts(sourceChainSelector, root)).remainingAccounts(accounts).instruction();
     const outcome = await this.sendWithLookupTable(computeUnits, execute);
     return {
       messageId,
