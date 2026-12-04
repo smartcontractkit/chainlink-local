@@ -250,6 +250,13 @@ validation). It does not simulate:
 
 Use fork mode to test these against the real contracts.
 
+### Solana (preview)
+
+`@chainlink/local/svm` delivers CCIP messages and tokens between a Solidity contract and a Solana program, in both
+directions, through the real CCIP Solana programs (CCIP 2.0 and 1.6 lanes) running in a local Surfpool validator. It is
+for Hardhat 3 projects and runs on macOS (arm64, x64) and Linux x64 (glibc). See
+[scripts/svm/README.md](./scripts/svm/README.md) for installation and usage.
+
 ### Learn more
 
 To view detailed documentation and more examples, visit the [Chainlink Local Documentation](https://docs.chain.link/chainlink-local).

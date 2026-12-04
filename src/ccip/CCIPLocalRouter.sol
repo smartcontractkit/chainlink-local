@@ -79,9 +79,10 @@ contract CCIPLocalRouter is IRouter, IRouterClient {
     error InvalidDataLength(ExtraArgsCodec.EncodingErrorLocation location, uint256 offset);
 
     /// @notice The CCIP version of the lane that Solana-bound sends are validated against.
-    /// @dev V2_0: Router 1.2 + OnRamp 2.0.0 + FeeQuoter 2.0.0. V1_6: Router 1.2 + OnRamp 1.6.0 + FeeQuoter 2.0.0, the
-    ///      lane mainnet Ethereum -> Solana runs today (OnRamp 0x913814782144864e523C3FdB78E3ca25D2c2aeCa uses
-    ///      FeeQuoter 0x93669Cf8EabE869687544De34B453063fb23Bb69, read on 19 Nov 2026).
+    /// @dev V2_0: Router 1.2 + OnRamp 2.0.0 + FeeQuoter 2.0.0, the lanes Ethereum Sepolia -> Solana devnet and Ethereum
+    ///      -> Solana mainnet run. V1_6: Router 1.2 + OnRamp 1.6.0 + FeeQuoter 2.0.0, the lanes Arbitrum, Base, Avalanche
+    ///      and BNB Chain -> Solana mainnet run (e.g. Arbitrum One OnRamp 0x76a443768A5e3B8d1AED0105FC250877841Deb40
+    ///      uses FeeQuoter 0x0CD18bCDC13DB7465b2Ff5728Ca045aDeC1D182f, read on 4 Dec 2026).
     enum SvmLaneVersion {
         V2_0,
         V1_6
