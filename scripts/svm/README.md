@@ -64,7 +64,9 @@ Behind a proxy, run Node 22.21 or newer with `NODE_USE_ENV_PROXY=1` and `HTTPS_P
 
 ## CCIP versions
 
-`startSvmLocal({ ccipVersion })` picks the lane. `deliver()` and its result are the same.
+`startSvmLocal({ ccipVersion })` picks the lane. `deliver()` and its result are the same. Pick the version of the lane
+you will use: Ethereum Sepolia -> Solana devnet and Ethereum -> Solana mainnet run CCIP 2.0; Arbitrum, Base, Avalanche
+and BNB Chain -> Solana mainnet run CCIP 1.6 (read from each Router's OnRamp on 4 Dec 2026).
 
 | `ccipVersion` | Pinned release | Download |
 | --- | --- | --- |
@@ -164,7 +166,7 @@ await routerContract.setSvmLane(await ethers.deployContract("CCIPLocalSvmLane", 
 A lane has one CCIP version, and both halves must agree. On Solana, `startSvmLocal({ ccipVersion })` picks the programs.
 On the EVM side, `router.setSvmLaneVersion(1)` makes `CCIPLocalRouter` apply the CCIP 1.6 send rules to Solana-bound
 messages (0 = `V2_0`, the default; `getSvmLaneVersion()` reads it back). On 1.6 the router rejects at send time what the
-live 1.6 lane rejects: more than 1,400,000 compute units or 1,280 bytes (payload plus 32 bytes per account and 2
+live 1.6 lanes reject: more than 400,000 compute units or 1,280 bytes (payload plus 32 bytes per account and 2
 fixed ones), a writable bitmap with bits beyond the accounts (`InvalidSVMExtraArgsWritableBitmap`), more than 64
 accounts, accounts with a zero receiver. The 2.0 limits are 3,000,000 compute units and 30,000 bytes. `routeToSvm` reads the
 router's version from the receipt's provider and throws if it differs from `svm.ccipVersion`.
@@ -465,8 +467,9 @@ Real:
 - The EVM side of the send, through `CCIPLocalRouter` and its `CCIPLocalSvmLane`:
   - 2.0 lane (default): the Router 1.2 and OnRamp 2.0 checks for Solana (extra-args tag, 3,000,000 compute-unit cap,
     255 accounts, one token at most, 30,000-byte payload, 32-byte receiver) and nothing more.
-  - 1.6 lane (`setSvmLaneVersion(1)`): the Router 1.2, OnRamp 1.6.0 and FeeQuoter 2.0.0 checks of the live mainnet
-    Ethereum -> Solana lane, in its order and with its errors: 1,400,000 compute units, 1,280 bytes (payload plus 32
+  - 1.6 lane (`setSvmLaneVersion(1)`): the Router 1.2, OnRamp 1.6.0 and FeeQuoter 2.0.0 checks of the live 1.6
+    lanes to Solana (Arbitrum, Base, Avalanche, BNB Chain), in their order and with their errors: 400,000 compute
+    units, 1,280 bytes (payload plus 32
     bytes per account and 2 fixed ones), at most 64 accounts, the writable bitmap, no accounts for a zero receiver, a
     token receiver when tokens are sent, one token at most.
 - The OffRamp accepts one onRamp for the EVM source chain, as a live lane does: the router that emitted the first
