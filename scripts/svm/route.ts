@@ -294,7 +294,8 @@ export async function routeFromSvm(
   }
   const router = await checkLane(svm, lane, "routeFromSvm");
 
-  const laneAddress = await lane.getAddress();
+  // Checksummed like the receipt's log addresses: a lane attached at a lowercase address (forge's broadcast files) must match.
+  const laneAddress = getAddress(await lane.getAddress());
   const results: RouteFromSvmResult[] = [];
   for (const message of list) {
     const { token } = message;
