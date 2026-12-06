@@ -42,6 +42,7 @@ assertPeersInstalled();
 // Loaded only now: a static `export ... from` would load @solana/web3.js before the check above.
 const implementation = await import("./local.ts");
 const fork = await import("./fork.ts");
+const forkEvm = await import("./forkEvm.ts");
 const extraArgs = await import("./extraArgs.ts");
 const route = await import("./route.ts");
 const receiver = await import("./exampleReceiver.ts");
@@ -49,6 +50,10 @@ const send20 = await import("./send20.ts");
 
 export const startSvmLocal = implementation.startSvmLocal;
 export const startSvmFork = fork.startSvmFork;
+export const routeForkToSvm = forkEvm.routeForkToSvm;
+export const readSvmSends = forkEvm.readSvmSends;
+export const executeOnEvmFork = forkEvm.executeOnEvmFork;
+export const SVM_FORK_LANES = forkEvm.SVM_FORK_LANES;
 export const svmExtraArgs = extraArgs.svmExtraArgs;
 export const routeToSvm = route.routeToSvm;
 export const routeFromSvm = route.routeFromSvm;
@@ -61,6 +66,7 @@ export type { SvmExtraArgsOptions } from "./extraArgs.ts";
 export type { ExampleReceiver } from "./exampleReceiver.ts";
 export type { EvmReceiptLike, RouteAllDelivery, RouteAllOptions, RouteAllResult, RetryToSvmResult, RouteFromSvmResult, RouteResult } from "./route.ts";
 export type { SvmCluster, SvmForkOptions } from "./fork.ts";
+export type { EvmForkConnection, ExecuteOnEvmForkResult, SvmForkLane, SvmSend, SvmToEvmMessage } from "./forkEvm.ts";
 export type { DeliverEncodedOptions, DeliverOptions, DeliverResult, RetryOptions, RetryResult, StartOptions, SvmLocal } from "./local.ts";
 export type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 export type { CcipVersion } from "./artifacts.ts";

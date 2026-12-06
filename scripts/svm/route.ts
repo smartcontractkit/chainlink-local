@@ -49,6 +49,11 @@ function deliveredToSolana(svm: SvmLocal): Map<string, string> {
   return delivered;
 }
 
+/** Records a delivery made outside `routeToSvm` (fork mode), so `retryToSvm` and `routeAll` know it. */
+export function rememberDeliveredToSolana(svm: SvmLocal, evmMessageId: string, solanaMessageId: string): void {
+  deliveredToSolana(svm).set(evmMessageId.toLowerCase(), solanaMessageId);
+}
+
 /**
  * Executes again a message `routeToSvm` delivered that failed, by the id `ccipSend` returned (`evmMessageId`), with
  * the same message: `svm.retry` for the Solana id it was delivered as. Fix the cause first. The result carries the
@@ -289,7 +294,8 @@ export async function routeFromSvm(
   }
   const router = await checkLane(svm, lane, "routeFromSvm");
 
-  const laneAddress = await lane.getAddress();
+  // Checksummed like the receipt's log addresses: a lane attached at a lowercase address (forge's broadcast files) must match.
+  const laneAddress = getAddress(await lane.getAddress());
   const results: RouteFromSvmResult[] = [];
   for (const message of list) {
     const { token } = message;

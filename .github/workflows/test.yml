@@ -111,7 +111,8 @@ jobs:
   svm-macos:
     name: Solana (SVM) on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    # macos-15-intel took 19-21 minutes; 45 leaves room for a slow runner or a cold program cache.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
