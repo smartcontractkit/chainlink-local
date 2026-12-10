@@ -452,7 +452,8 @@ await retryToSvm(svm, routed.evmMessageId);                           // by the 
 
 Fork mode runs the same flow against live state: a Hardhat 3 fork of Ethereum Sepolia or Ethereum mainnet, whose live
 Router and OnRamp take your `ccipSend` and charge the live fee, and a fork of Solana devnet or mainnet-beta, whose live
-CCIP programs execute it. Both forks are local: nothing is broadcast. Both lanes are CCIP 2.0.
+CCIP programs execute it. Both forks are local: nothing is broadcast. The EVM helpers below are for the CCIP 2.0 lane; the
+Solana fork also serves the cluster's CCIP 1.6 lanes.
 
 | EVM fork | Solana fork | `SVM_FORK_LANES` key |
 | --- | --- | --- |
@@ -505,9 +506,30 @@ svm.stop();
   `SOLANA_DEVNET_RPC_URL` / `SOLANA_MAINNET_RPC_URL`, else the cluster's public endpoint, which is rate limited: use
   your own for repeated runs. It fails after 10 s on an unreachable endpoint, and throws unless the live OffRamp reports
   CCIP 2.x. Its errors name only the endpoint's origin, because a provider URL often holds an API key.
-- It returns an `SvmLocal`: `deliver`, `retry`, `deliverEncoded`, `deployProgram`, `connection` and `stop` work as in
-  local mode, and `svm.ccip.chainSelector` is the cluster's selector. `send` and the token helpers work too, with the
-  limits below.
+- It returns an `SvmFork` (an `SvmLocal` plus `deliverEvmMessage16`): `deliver`, `retry`, `deliverEncoded`,
+  `deployProgram`, `connection` and `stop` work as in local mode, and `svm.ccip.chainSelector` is the cluster's
+  selector. `send` and the token helpers work too, with the limits below.
+- CCIP 1.6 lanes: the same fork also serves these EVM chains, through the live 1.6 OffRamp. Omit the selector for the 2.0
+  chain (Sepolia on devnet, Ethereum on mainnet-beta).
+
+  | Cluster | CCIP 1.6 chains |
+  | --- | --- |
+  | devnet | Arbitrum Sepolia, Base Sepolia, BNB Chain testnet |
+  | mainnet-beta | Arbitrum, Base, BNB Chain |
+
+  `svm.deliver({ sourceChainSelector })` and `svm.send({ destChainSelector })` pick the lane by the chain's selector;
+  `svm.retry(messageId)` follows the lane the message was delivered on. A selector that is not one of the cluster's
+  lanes throws and lists the supported chains. A 1.6 delivery commits a one-message root and executes it, from the onRamp
+  the live OffRamp holds for the chain and with the live next sequence number. A 1.6 `send` needs no setup either; it is
+  out-of-order (nonce 0), as the live destination configs require, with the fee in native SOL. Tokens work as above, with
+  `destChainSelector`: the live pool's chain config for that chain is used.
+- `svm.deliverEvmMessage16(message)` runs a CCIP 1.6 message as its EVM OnRamp emitted it (`EvmToSvmMessage16`: the
+  `CCIPMessageSent` fields `messageId`, `sourceChainSelector`, `sequenceNumber`, `nonce`, `sender`, `data`, `receiver`,
+  `extraArgs`, `tokenAmounts`). It commits a root with the message's own id and sequence number (which must be the one
+  the live OffRamp expects next) and executes it with the compute units, accounts and token receiver of its
+  `SVMExtraArgsV1`. `retryToSvm(svm, messageId)` and `svm.retry(messageId)` retry a failure.
+- Deploy your own receiver program with `svm.deployProgram`, as the cluster does not have it. Do not reuse the id of a
+  program that already exists on the cluster: its state is live state.
 - `svm.send` goes through the live Router to the cluster's EVM chain (Sepolia on devnet, Ethereum on mainnet-beta). No
   send setup runs, so the live FeeQuoter and Router configuration is untouched, the live default executor applies, and
   the fee is the live one, in native SOL (fund the sender; paying in LINK is not supported). Tokens are the cluster's
@@ -556,14 +578,14 @@ svm.stop();
 Real: on the EVM side, the live Router, OnRamp and fee, and for Solana -> EVM the live OffRamp and token pool. On Solana, the live CCIP 2.0 programs with their live
 configuration: the OffRamp's source-chain config and the onRamp it accepts, and the RMN Remote curse state.
 
-Simulated: on Solana, the CommitteeVerifier's signers. Nobody has the live committee's keys, so `startSvmFork` rewrites
-the verifier's owner in the forked state and calls its own `set_signer_config` to install the local committee for the
-EVM source chain. On the EVM side, `routeForkFromSvm` replaces the live verifier's implementation with a no-op (the
+Simulated: on Solana, the trust anchor. Nobody has the live committees' keys, so `startSvmFork` rewrites the owner of the
+CommitteeVerifier (2.0) in the forked state and calls its own `set_signer_config` to install the local committee for the
+EVM source chain, and does the same for the 1.6 OffRamp: it makes the payer the owner and calls the program's own
+`set_ocr_config` to install the local commit signers and transmitter, and the payer as the execution transmitter. On the EVM side, `routeForkFromSvm` replaces the live verifier's implementation with a no-op (the
 owner is impersonated), as `CCIPLocalSimulatorFork` does for EVM lanes, so the committee's signatures are not checked.
 Only the forks' local state changes.
 
-Not on a fork yet: the CCIP 1.6 lanes (Arbitrum, Base, Avalanche and BNB Chain to Solana). The first calls on a fork
-fetch the live accounts they touch, so expect seconds rather than the milliseconds of local mode.
+The first calls on a fork fetch the live accounts they touch, so expect seconds rather than the milliseconds of local mode.
 
 ## Timing
 

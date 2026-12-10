@@ -6,6 +6,7 @@
 // both transactions are sent by the one configured transmitter, the payer. The message is a one-leaf tree.
 
 import fs from "node:fs";
+import { getBytes } from "ethers";
 import anchor from "@anchor-lang/core";
 import {
   ComputeBudgetProgram,
@@ -22,7 +23,7 @@ import {
 } from "@solana/web3.js";
 import { resolveArtifacts } from "./artifacts.ts";
 import { EVM_CHAIN_SELECTOR, SEEDS, SVM_CHAIN_SELECTOR, pda, selectorSeed } from "./constants.ts";
-import { checkDeliverOptions, checkRetryComputeUnits, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
+import { TOKEN_COMPUTE_UNITS, checkDeliverOptions, checkRetryComputeUnits, describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
 import {
   encodeCommitReport,
   encodeExecutionReport,
@@ -34,10 +35,12 @@ import {
 } from "./leaf16.ts";
 import { CCIP_PROGRAMS_1_6, deployCcipPrograms } from "./programs.ts";
 import { SvmRuntime } from "./runtime.ts";
+import { decodeSvmExtraArgs } from "./extraArgs.ts";
+import { ForkTokens16 } from "./forkTokens.ts";
 import { Sender16 } from "./send16.ts";
 import type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 import type { DeliverOptions, DeliverResult, RetryOptions, RetryResult, SvmLocal } from "./local.ts";
-import { TokenSupport, encodeDecimals, type BurnMintToken, type LinkTokenOptions } from "./tokens.ts";
+import { TokenSupport, encodeDecimals, type BurnMintToken, type LinkTokenOptions, type ResolvedToken, type TokenOps } from "./tokens.ts";
 import {
   COMMIT_CONFIG_DIGEST,
   EXECUTION_CONFIG_DIGEST,
@@ -51,6 +54,47 @@ import {
 } from "./trust16.ts";
 
 const { BN } = anchor;
+
+/**
+ * A CCIP 1.6 message from an EVM chain, with the fields its OnRamp emitted in `CCIPMessageSent` (`EVM2AnyRampMessage`).
+ * `deliverEvmMessage16` of a fork runs it through the live OffRamp.
+ */
+export interface EvmToSvmMessage16 {
+  /** `0x` + 32 bytes: the OnRamp's message id. */
+  messageId: string;
+  sourceChainSelector: bigint;
+  sequenceNumber: bigint;
+  /** 0 for out-of-order execution, which a Solana destination requires. */
+  nonce: bigint;
+  /** `0x` + 20 bytes: the EVM sender. */
+  sender: string;
+  data: Uint8Array;
+  /** 32 bytes: the receiver program, or zero for a token-only message. */
+  receiver: Uint8Array;
+  /** The raw `SVMExtraArgsV1` bytes: tag `0x1f3b3aba` and the ABI-encoded struct. */
+  extraArgs: Uint8Array;
+  tokenAmounts: {
+    /** `0x` + 20 bytes: the source pool. */
+    sourcePoolAddress: string;
+    /** 32 bytes: the Solana mint. */
+    destTokenAddress: Uint8Array;
+    extraData: Uint8Array;
+    amount: bigint;
+    /** `abi.encode(uint32 destGasAmount)`. */
+    destExecData: Uint8Array;
+  }[];
+}
+
+/** What `Local16` needs from its tokens: `TokenSupport` on the local chain, `ForkTokens16` on a fork. */
+type Tokens16 = TokenOps & { accounts16(token: ResolvedToken, sourceChainSelector: bigint): { pubkey: PublicKey; isWritable: boolean }[] };
+
+/** What differs between the local chain and a fork of a live cluster. */
+interface Lane16 {
+  /** Selector of the Solana chain the OffRamp runs on: the message's destination. */
+  chainSelector: bigint;
+  /** The live OffRamp (taken over, see fork.ts) instead of the local one. */
+  fork: boolean;
+}
 
 const DEFAULT_SENDER = Buffer.alloc(20, 2);
 /** Two secp256k1 recoveries and a PDA creation: well under 400,000, and unrelated to the message's limit. */
@@ -87,7 +131,8 @@ interface Delivered16 {
   computeUnits: number;
 }
 
-class Local16 implements SvmLocal {
+/** Not exported from the package index: `startSvmLocal` and `startSvmFork` construct it. */
+export class Local16 implements SvmLocal {
   readonly ccipVersion = "1.6" as const;
   readonly connection: Connection;
   readonly payer: Keypair;
@@ -96,15 +141,18 @@ class Local16 implements SvmLocal {
     offRamp: new PublicKey(CCIP_PROGRAMS_1_6.ccip_offramp),
     chainSelector: SVM_CHAIN_SELECTOR,
   };
+  private readonly lane: Lane16;
   private readonly runtime: SvmRuntime;
   private readonly programs: CcipPrograms16;
-  private readonly tokens: TokenSupport;
+  private readonly tokens: Tokens16;
   private readonly sender: Sender16;
   /** Per Solana message id, in delivery order. */
   private readonly delivered = new Map<string, Delivered16>();
   private readonly offRampConfig = pda([Buffer.from(SEEDS.config)], this.ccip.offRamp);
 
-  constructor(runtime: SvmRuntime, programs: CcipPrograms16, tokens: TokenSupport, sender: Sender16) {
+  constructor(runtime: SvmRuntime, programs: CcipPrograms16, tokens: Tokens16, sender: Sender16, lane: Lane16 = { chainSelector: SVM_CHAIN_SELECTOR, fork: false }) {
+    this.lane = lane;
+    this.ccip.chainSelector = lane.chainSelector;
     this.runtime = runtime;
     this.programs = programs;
     this.tokens = tokens;
@@ -171,7 +219,7 @@ class Local16 implements SvmLocal {
     const { onRamp, sequenceNumber } = await this.laneState(sourceChainSelector, options.onRampAddress);
 
     const sender = Buffer.from(options.sender ?? DEFAULT_SENDER);
-    const idFields = { sourceChainSelector, destChainSelector: SVM_CHAIN_SELECTOR, sequenceNumber, sender, data, onRamp };
+    const idFields = { sourceChainSelector, destChainSelector: this.ccip.chainSelector, sequenceNumber, sender, data, onRamp };
     const message: Message16 = {
       ...idFields,
       messageId: localMessageId(idFields, options.receiverProgram ?? PublicKey.default),
@@ -192,6 +240,82 @@ class Local16 implements SvmLocal {
         ],
       }),
     };
+    const tokenAccounts = token
+      ? this.tokens.accounts16(token, sourceChainSelector).map((account) => ({ ...account, isSigner: false }))
+      : [];
+    return this.commitAndExecute(message, { receiver: options.receiverProgram, receiverAccounts, bitmap: receiverWritableBitmap, tokenAccounts, computeUnits });
+  }
+
+  /**
+   * Fork only: commits a one-message root for `message` as an EVM OnRamp emitted it, with the live onRamp, its id and
+   * its sequence number, and executes it with the compute units of its extra args. Whatever Solana does is returned;
+   * only a message that cannot be a CCIP 1.6 message to Solana throws. The sequence number has to be the one the live
+   * OffRamp expects next from that source chain, else the commit fails.
+   */
+  async deliverEvmMessage16(message: EvmToSvmMessage16): Promise<DeliverResult> {
+    if (!this.lane.fork) throw new Error("deliverEvmMessage16 is only available on startSvmFork");
+    if (message.nonce !== 0n) {
+      throw new Error(`deliverEvmMessage16: nonce is ${message.nonce}; a message to Solana is executed out of order, with nonce 0`);
+    }
+    const args = decodeSvmExtraArgs(message.extraArgs);
+    const key = (bytes: Uint8Array, what: string) => {
+      if (bytes.length !== 32) throw new Error(`deliverEvmMessage16: ${what} must be 32 bytes, got ${bytes.length}`);
+      return new PublicKey(bytes);
+    };
+    const isZero = (bytes: Uint8Array) => bytes.every((byte) => byte === 0);
+    const receiver = isZero(message.receiver) ? undefined : key(message.receiver, "receiver");
+    const receiverAccounts = args.accounts.map((account, i) => key(account, `extraArgs.accounts[${i}]`));
+    const tokenReceiver = isZero(args.tokenReceiver) ? undefined : key(args.tokenReceiver, "extraArgs.tokenReceiver");
+    const tokenAmounts = message.tokenAmounts.map((token) => ({
+      // The live execution DON puts the 20 raw bytes of the EVM sender and of the source pool in the message.
+      sourcePool: getBytes(token.sourcePoolAddress),
+      destToken: key(token.destTokenAddress, "tokenAmounts.destTokenAddress"),
+      // `abi.encode(uint32)`; the SVM OffRamp does not use it.
+      destGasAmount: token.destExecData.length === 32 ? Buffer.from(token.destExecData).readUInt32BE(28) : 0,
+      extraData: token.extraData,
+      amount: token.amount,
+    }));
+    if (tokenAmounts.length > 1) throw new Error("deliverEvmMessage16: a message with more than one token is not supported");
+    if (tokenAmounts.length === 1 && !tokenReceiver) throw new Error("deliverEvmMessage16: a message with a token needs extraArgs.tokenReceiver");
+
+    const { onRamp } = await this.laneState(message.sourceChainSelector);
+    const record: Message16 = {
+      messageId: getBytes(message.messageId),
+      sourceChainSelector: message.sourceChainSelector,
+      destChainSelector: this.ccip.chainSelector,
+      sequenceNumber: message.sequenceNumber,
+      sender: getBytes(message.sender),
+      data: message.data,
+      computeUnits: args.computeUnits,
+      writableBitmap: args.accountIsWritableBitmap,
+      receiverAndAccounts: receiver ? [receiver, ...receiverAccounts] : [],
+      onRamp,
+      ...(tokenReceiver && { tokenReceiver }),
+      ...(tokenAmounts.length > 0 && { tokenAmounts }),
+    };
+    const tokens = this.tokens as unknown as ForkTokens16;
+    const tokenAccounts =
+      tokenAmounts.length > 0
+        ? (await tokens.receiveAccounts16(tokenAmounts[0].destToken, tokenReceiver!, message.sourceChainSelector, this.ccip.offRamp)).map((account) => ({ ...account, isSigner: false }))
+        : [];
+    // A token transfer adds the pool call to the receiver's compute units, as in `deliver`.
+    const computeUnits = args.computeUnits + (tokenAmounts.length > 0 ? TOKEN_COMPUTE_UNITS : 0);
+    return this.commitAndExecute(record, { receiver, receiverAccounts: receiverAccounts, bitmap: args.accountIsWritableBitmap, tokenAccounts, computeUnits });
+  }
+
+  /** Commits the one-message root of `message`, then executes it; `computeUnits` is the execution transaction's limit. */
+  private async commitAndExecute(
+    message: Message16,
+    run: {
+      receiver: PublicKey | undefined;
+      receiverAccounts: PublicKey[];
+      bitmap: bigint;
+      tokenAccounts: { pubkey: PublicKey; isWritable: boolean; isSigner: boolean }[];
+      computeUnits: number;
+    },
+  ): Promise<DeliverResult> {
+    const { receiver, receiverAccounts, bitmap, tokenAccounts, computeUnits } = run;
+    const { sequenceNumber, sourceChainSelector } = message;
     const messageId = "0x" + Buffer.from(message.messageId).toString("hex");
 
     // Commit: the leaf is the root of a one-message tree.
@@ -217,23 +341,20 @@ class Local16 implements SvmLocal {
     // Execute: message accounts follow the receiver and its external-execution signer. A bit set in the
     // bitmap makes the account writable in the transaction, which the OffRamp checks. The token accounts come
     // after them, and `token_indexes` tells the OffRamp where they start.
-    const messageAccounts = options.receiverProgram
+    const messageAccounts = receiver
       ? [
-          { pubkey: options.receiverProgram, isWritable: false, isSigner: false },
+          { pubkey: receiver, isWritable: false, isSigner: false },
           {
-            pubkey: pda([Buffer.from("external_execution_config"), options.receiverProgram.toBuffer()], this.ccip.offRamp),
+            pubkey: pda([Buffer.from("external_execution_config"), receiver.toBuffer()], this.ccip.offRamp),
             isWritable: false,
             isSigner: false,
           },
           ...receiverAccounts.map((pubkey, i) => ({
             pubkey,
-            isWritable: i < 64 && ((receiverWritableBitmap >> BigInt(i)) & 1n) === 1n,
+            isWritable: i < 64 && ((bitmap >> BigInt(i)) & 1n) === 1n,
             isSigner: false,
           })),
         ]
-      : [];
-    const tokenAccounts = token
-      ? this.tokens.accounts16(token, sourceChainSelector).map((account) => ({ ...account, isSigner: false }))
       : [];
     const record: Delivered16 = {
       message,
@@ -241,8 +362,8 @@ class Local16 implements SvmLocal {
       sequenceNumber,
       sourceChainSelector,
       accounts: [...messageAccounts, ...tokenAccounts],
-      tokenIndexes: token ? Buffer.from([messageAccounts.length]) : Buffer.alloc(0),
-      receiver: options.receiverProgram,
+      tokenIndexes: tokenAccounts.length > 0 ? Buffer.from([messageAccounts.length]) : Buffer.alloc(0),
+      receiver,
       computeUnits,
     };
     this.delivered.set(messageId, record);
@@ -347,9 +468,15 @@ class Local16 implements SvmLocal {
     const read = async () => this.programs.offRamp.account.sourceChain.fetchNullable(sourceChain, "confirmed");
     let state = await read();
     if (!state) {
-      throw new Error(`deliver: source chain ${sourceChainSelector} is not configured; only ${EVM_CHAIN_SELECTOR} is`);
+      throw new Error(
+        this.lane.fork
+          ? `deliver: source chain ${sourceChainSelector} is not configured on the live OffRamp`
+          : `deliver: source chain ${sourceChainSelector} is not configured; only ${EVM_CHAIN_SELECTOR} is`,
+      );
     }
     const accepted = (): Buffer => Buffer.from(state.config.onRamp.bytes.slice(0, state.config.onRamp.len));
+    // On a fork the live onRamp stays: a different `requested` one goes into the leaf and the live OffRamp's commit rejects it.
+    if (this.lane.fork) return { onRamp: requested === undefined ? accepted() : Buffer.from(requested), sequenceNumber: BigInt(state.state.minSeqNr.toString()) };
     if (requested !== undefined) {
       const onRamp = Buffer.from(requested);
       if (accepted().equals(PLACEHOLDER_ON_RAMP_1_6) && !onRamp.equals(accepted())) {

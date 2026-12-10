@@ -21,7 +21,7 @@ import {
   type CheckedSend,
   type SvmSentMessage,
 } from "./send.ts";
-import { TOKEN_PROGRAM, associatedTokenAddress, type TokenSupport } from "./tokens.ts";
+import { TOKEN_PROGRAM, associatedTokenAddress, type TokenOps, type TokenSupport } from "./tokens.ts";
 import { createStandInMint, sendPacked } from "./trust.ts";
 import type { CcipPrograms16 } from "./trust16.ts";
 
@@ -151,7 +151,16 @@ async function setupSend16(runtime: SvmRuntime, programs: CcipPrograms16): Promi
   return linkMint;
 }
 
-export class Sender16 extends SendSupport<TokenSupport> {
+/** What a 1.6 send needs from its tokens: `TokenSupport` on the local chain, `ForkTokens16` on a fork. */
+export interface SendTokens16 extends Pick<TokenOps, "assertSendable" | "linkedMint"> {
+  /** The accounts `ccip_send` takes after its fixed ones for one token; `destChainSelector` is the fork's destination. */
+  sendAccounts16(mint: PublicKey, sender: PublicKey, destChainSelector?: bigint): SendAccount[] | Promise<SendAccount[]>;
+}
+type SendAccount = { pubkey: PublicKey; isWritable: boolean };
+
+export class Sender16 extends SendSupport<SendTokens16> {
+  /** On a fork: the live lane. The destination comes with each send, and the live destination configs enforce out-of-order execution. */
+  private readonly fork: boolean;
   private readonly programs: CcipPrograms16;
   /** The LINK stand-in the Router and FeeQuoter validate; every send passes its billing config. */
   private readonly linkMint: PublicKey;
@@ -161,15 +170,23 @@ export class Sender16 extends SendSupport<TokenSupport> {
   /** Runs the send setup, then returns the sender. */
   static async create(runtime: SvmRuntime, programs: CcipPrograms16, tokens: TokenSupport): Promise<Sender16> {
     const linkMint = await setupSend16(runtime, programs);
-    const sender = new Sender16(runtime, programs, tokens, linkMint);
+    const sender = new Sender16(runtime, programs, tokens, linkMint, false);
     await sender.markSetupDone();
     return sender;
   }
 
-  private constructor(runtime: SvmRuntime, programs: CcipPrograms16, tokens: TokenSupport, linkMint: PublicKey) {
+  /** The sender of a fork: no setup (the live Router and FeeQuoter are configured), `linkMint` is the live Router's. */
+  static async createFork(runtime: SvmRuntime, programs: CcipPrograms16, tokens: SendTokens16, linkMint: PublicKey): Promise<Sender16> {
+    const sender = new Sender16(runtime, programs, tokens, linkMint, true);
+    await sender.markSetupDone();
+    return sender;
+  }
+
+  private constructor(runtime: SvmRuntime, programs: CcipPrograms16, tokens: SendTokens16, linkMint: PublicKey, fork: boolean) {
     super(runtime, tokens, new PublicKey(CCIP_PROGRAMS_1_6.ccip_router));
     this.programs = programs;
     this.linkMint = linkMint;
+    this.fork = fork;
   }
 
   protected async buildSend(send: CheckedSend): Promise<TransactionInstruction> {
@@ -177,14 +194,17 @@ export class Sender16 extends SendSupport<TokenSupport> {
     const config = (program: PublicKey) => pda([Buffer.from("config")], program);
     const billingConfig = (mint: PublicKey) => pda([Buffer.from("fee_billing_token_config"), mint.toBuffer()], feeQuoter);
     const authority = send.sender.publicKey;
-    const evmSelector = new BN(EVM_CHAIN_SELECTOR.toString());
+    const destChainSelector = this.fork ? send.destChainSelector! : EVM_CHAIN_SELECTOR;
+    const evmSelector = new BN(destChainSelector.toString());
 
-    // Receiver: the 20-byte EVM address left-padded to 32. Extra args: tag, gas limit (u128 LE), out-of-order false.
+    // Receiver: the 20-byte EVM address left-padded to 32. Extra args: tag, gas limit (u128 LE), out-of-order (a fork's
+    // live lanes require true; the local lane's destination does not enforce it).
     const receiver = Buffer.alloc(32);
     send.receiver.copy(receiver, 12);
     const extraArgs = Buffer.alloc(21);
     extraArgs.writeUInt32BE(GENERIC_EXTRA_ARGS_V2_TAG, 0);
     extraArgs.writeBigUInt64LE(send.gasLimit, 4);
+    extraArgs[20] = this.fork ? 1 : 0;
     const message = {
       receiver,
       data: send.data,
@@ -196,8 +216,8 @@ export class Sender16 extends SendSupport<TokenSupport> {
       .ccipSend(evmSelector, message, Buffer.from(send.token ? [0] : []))
       .accounts({
         config: config(router),
-        destChainState: pda([Buffer.from("dest_chain_state"), selectorSeed(EVM_CHAIN_SELECTOR)], router),
-        nonce: pda([Buffer.from("nonce"), selectorSeed(EVM_CHAIN_SELECTOR), authority.toBuffer()], router),
+        destChainState: pda([Buffer.from("dest_chain_state"), selectorSeed(destChainSelector)], router),
+        nonce: pda([Buffer.from("nonce"), selectorSeed(destChainSelector), authority.toBuffer()], router),
         authority,
         systemProgram: SystemProgram.programId,
         feeTokenProgram: TOKEN_PROGRAM,
@@ -207,7 +227,7 @@ export class Sender16 extends SendSupport<TokenSupport> {
         feeBillingSigner: this.billingSigner,
         feeQuoter,
         feeQuoterConfig: config(feeQuoter),
-        feeQuoterDestChain: pda([Buffer.from("dest_chain"), selectorSeed(EVM_CHAIN_SELECTOR)], feeQuoter),
+        feeQuoterDestChain: pda([Buffer.from("dest_chain"), selectorSeed(destChainSelector)], feeQuoter),
         feeQuoterBillingTokenConfig: billingConfig(NATIVE_MINT),
         feeQuoterLinkTokenConfig: billingConfig(this.linkMint),
         rmnRemote: this.rmnRemote,
@@ -215,7 +235,9 @@ export class Sender16 extends SendSupport<TokenSupport> {
         rmnRemoteConfig: config(this.rmnRemote),
       })
       .remainingAccounts(
-        send.token ? this.tokens.sendAccounts16(send.token.mint, authority).map((account) => ({ ...account, isSigner: false })) : [],
+        send.token
+          ? (await this.tokens.sendAccounts16(send.token.mint, authority, destChainSelector)).map((account) => ({ ...account, isSigner: false }))
+          : [],
       )
       .instruction();
   }
