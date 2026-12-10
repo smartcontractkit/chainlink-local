@@ -611,3 +611,14 @@ as a suffix. Expected output ends with every test passing, and prints lines such
 [svm-result] BnM token-only@2.0: 168488 compute units
 [svm-result] 1000 CU: compute budget exceeded: used 1000 of 1000 compute units; raise computeUnits
 ```
+
+The fork-mode tests are separate, because they need network access and EVM RPC URLs:
+
+```sh
+npm run test:svm-fork        # Solana devnet and mainnet-beta forks
+npm run test:svm-fork-evm    # with Hardhat forks; needs ETHEREUM_SEPOLIA_RPC_URL and ETHEREUM_MAINNET_RPC_URL
+```
+
+In CI they run in the manual "Fork tests" job of `test.yml` (run it from the Actions tab), with the RPC URLs from the
+repository secrets. `SOLANA_DEVNET_RPC_URL` and `SOLANA_MAINNET_RPC_URL` are optional there: without them the public
+Solana endpoints are used.
