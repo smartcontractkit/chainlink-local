@@ -14,10 +14,12 @@ and this project adheres to
   both directions (`routeToSvm`, `routeFromSvm`, `routeAll`), on CCIP 2.0 and CCIP 1.6 lanes, with retry of failed
   messages, through the real CCIP Solana programs in a local Surfpool validator. It runs on macOS (arm64, x64) and Linux
   x64 (glibc) and downloads the programs from their upstream releases on first use. Based on the prototype by `magiodev-cll` (`magiodev-cll/chainlink-local`, branch `feat/svm-local`). See `scripts/svm/README.md`.
-- Solana fork mode: `startSvmFork` forks live Solana devnet or mainnet-beta and runs its CCIP 2.0 programs, including
-  `svm.send` and the cluster's live tokens (such as CCIP-BnM on devnet). With a Hardhat 3 fork of Ethereum Sepolia or
-  Ethereum mainnet, `routeForkToSvm` delivers a real `ccipSend` and `routeForkFromSvm` a real Solana send, through the
-  live programs on both sides. See "Fork mode" in `scripts/svm/README.md`.
+- Solana fork mode: `startSvmFork` forks live Solana devnet or mainnet-beta and runs its CCIP 2.0 and 1.6 programs,
+  including `svm.send` and the cluster's live tokens (such as CCIP-BnM on devnet). With a Hardhat 3 fork of an EVM
+  chain of `SVM_FORK_LANES` (Ethereum Sepolia and Ethereum on CCIP 2.0; Arbitrum Sepolia, Base Sepolia, BNB Chain
+  testnet, Arbitrum, Base and BNB Chain on CCIP 1.6), `routeForkToSvm` delivers a real `ccipSend` and
+  `routeForkFromSvm` a real Solana send, through the live programs on both sides. See "Fork mode" in
+  `scripts/svm/README.md`.
 
 ### Fixed
 

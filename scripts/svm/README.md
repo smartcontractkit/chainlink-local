@@ -450,18 +450,26 @@ await retryToSvm(svm, routed.evmMessageId);                           // by the 
 
 ## Fork mode
 
-Fork mode runs the same flow against live state: a Hardhat 3 fork of Ethereum Sepolia or Ethereum mainnet, whose live
+Fork mode runs the same flow against live state: a Hardhat 3 fork of an EVM chain of `SVM_FORK_LANES`, whose live
 Router and OnRamp take your `ccipSend` and charge the live fee, and a fork of Solana devnet or mainnet-beta, whose live
-CCIP programs execute it. Both forks are local: nothing is broadcast. The EVM helpers below are for the CCIP 2.0 lane; the
-Solana fork also serves the cluster's CCIP 1.6 lanes.
+CCIP programs execute it. Both forks are local: nothing is broadcast.
 
-| EVM fork | Solana fork | `SVM_FORK_LANES` key |
-| --- | --- | --- |
-| Ethereum Sepolia | devnet | `11155111` |
-| Ethereum mainnet | mainnet-beta | `1` |
+| EVM fork | Solana fork | CCIP | `SVM_FORK_LANES` key | Hardhat network, RPC variable (this repo's `hardhat.config.ts`) |
+| --- | --- | --- | --- | --- |
+| Ethereum Sepolia | devnet | 2.0 | `11155111` | `sepoliaFork`, `ETHEREUM_SEPOLIA_RPC_URL` |
+| Arbitrum Sepolia | devnet | 1.6 | `421614` | `arbitrumSepoliaFork`, `ARBITRUM_SEPOLIA_RPC_URL` |
+| Base Sepolia | devnet | 1.6 | `84532` | `baseSepoliaFork`, `BASE_SEPOLIA_RPC_URL` |
+| BNB Chain testnet | devnet | 1.6 | `97` | `bnbTestnetFork`, `BNB_TESTNET_RPC_URL` |
+| Ethereum mainnet | mainnet-beta | 2.0 | `1` | `ethereumMainnetFork`, `ETHEREUM_MAINNET_RPC_URL` |
+| Arbitrum | mainnet-beta | 1.6 | `42161` | `arbitrumMainnetFork`, `ARBITRUM_MAINNET_RPC_URL` |
+| Base | mainnet-beta | 1.6 | `8453` | `baseMainnetFork`, `BASE_MAINNET_RPC_URL` |
+| BNB Chain | mainnet-beta | 1.6 | `56` | `bnbMainnetFork`, `BNB_MAINNET_RPC_URL` |
 
-`SVM_FORK_LANES[chainId]` gives the lane's live `router`, `evmChainSelector`, `solanaChainSelector` and `cluster`.
-Fork the EVM chain in `hardhat.config.ts`, with the RPC URL read from the environment (or the Hardhat keystore):
+`SVM_FORK_LANES[chainId]` gives the lane's live `router`, `ccipVersion`, `evmChainSelector`, `solanaChainSelector` and
+`cluster`, and `ccipBnM` (the EVM token and its devnet mint) on the testnet lanes. Only the Router is registered: the
+OnRamp and OffRamp are resolved on-chain. Use an archive-capable RPC URL for the EVM chain (BNB Chain testnet: a
+provider endpoint that forks, e.g. `https://bsc-testnet-rpc.publicnode.com`). Fork the EVM chain in
+`hardhat.config.ts`, with the RPC URL read from the environment (or the Hardhat keystore):
 
 ```ts
 import { configVariable, defineConfig } from "hardhat/config";
@@ -530,7 +538,8 @@ svm.stop();
   `SVMExtraArgsV1`. `retryToSvm(svm, messageId)` and `svm.retry(messageId)` retry a failure.
 - Deploy your own receiver program with `svm.deployProgram`, as the cluster does not have it. Do not reuse the id of a
   program that already exists on the cluster: its state is live state.
-- `svm.send` goes through the live Router to the cluster's EVM chain (Sepolia on devnet, Ethereum on mainnet-beta). No
+- `svm.send` goes through the live Router to the cluster's 2.0 chain (Sepolia on devnet, Ethereum on mainnet-beta), or
+  to a 1.6 chain with `destChainSelector`. No
   send setup runs, so the live FeeQuoter and Router configuration is untouched, the live default executor applies, and
   the fee is the live one, in native SOL (fund the sender; paying in LINK is not supported). Tokens are the cluster's
   live mints only, classic SPL Token or Token-2022 (devnet CCIP-BnM is Token-2022). `send({ token })` needs the mint in
@@ -545,7 +554,10 @@ svm.stop();
   `keccak256(encodedMessage)` the message id) and runs it with `svm.deliverEncoded` and the compute units it encodes.
   The Solana message id is the EVM one, so `retryToSvm(svm, result.evmMessageId)` retries a failure. It throws when the
   receipt sent nothing to Solana or `svm` forks the other cluster. `readSvmSends(receipt, { provider })` returns the
-  messages without delivering them. Both need only an ethers `Provider` connected to the EVM fork.
+  messages without delivering them. Both need only an ethers `Provider` connected to the EVM fork. On a CCIP 1.6 lane
+  the event is the 1.6 OnRamp's `CCIPMessageSent` (same emitter check); `readSvmSends` returns each send as an
+  `EvmToSvmMessage16` (`send.message`: ids, sequence number, sender, data, 32-byte receiver, raw `extraArgs`, token
+  amounts), and `routeForkToSvm` hands it to the Solana fork's `svm.deliverEvmMessage16`.
 - `svm.deliverEncoded(encodedMessage, { computeUnits? })` executes a CCIP 2.0 message that is already encoded
   (`MessageV1`, as the OnRamp emits it). It also works in local mode, on 2.0 only.
 - `routeForkFromSvm(connection, messages, { gasLimitOverride? })` takes a Hardhat 3 `network.connect()` result with
@@ -560,6 +572,16 @@ svm.stop();
   per message. A receiver or token failure is a `Failure` with the decoded reason (a receiver out of gas says so);
   call again to retry, with `gasLimitOverride` at least the message's limit. A message already executed, or a retry
   that fails again, throws.
+- On a CCIP 1.6 lane `routeForkFromSvm` takes `SvmSentMessage`s with `ccipVersion: "1.6"` and runs the live 1.6
+  OffRamp's `commit` and then `execute`. The one cheatcode: the OffRamp's `owner()` is impersonated once to install
+  local OCR3 signers (commit: 4 keys, 2 sign) and your first signer as transmitter, and the impersonation stops; the
+  live configs' verification flags stay. Each message is committed as a Merkle root of its own (the live source config
+  has RMN verification off, so it goes in the unblessed roots). Checked first, before any message runs: source and
+  destination selector, source chain enabled, the onRamp, the sender (32 bytes), nonce 0, `gasLimitOverride` and the
+  sequence number: the first new message must carry the OffRamp's `minSeqNr` and the next ones follow without gaps.
+  The result has the same shape (`gasUsed` comes from the OffRamp's event). A Failure is retried with the OffRamp's
+  `manuallyExecute` and `gasLimitOverride` as the receiver's gas limit (a fresh message given an override that fails is
+  retried with it at once); a retry that fails again throws.
 - Sending from Solana, with CCIP-BnM on a devnet fork and on to a Sepolia fork with `routeForkFromSvm`:
 
   ```ts
@@ -575,14 +597,17 @@ svm.stop();
 - `routeToSvm`, `routeFromSvm` and `routeAll` are for local mode. They read `CCIPLocalRouter` and `CCIPLocalSvmLane`,
   which a fork does not have.
 
-Real: on the EVM side, the live Router, OnRamp and fee, and for Solana -> EVM the live OffRamp and token pool. On Solana, the live CCIP 2.0 programs with their live
-configuration: the OffRamp's source-chain config and the onRamp it accepts, and the RMN Remote curse state.
+Real: on the EVM side, the live Router, OnRamp and fee, and for Solana -> EVM the live OffRamp (2.0 or 1.6) and token
+pool. On Solana, the live CCIP 2.0 and 1.6 programs with their live configuration: the OffRamps' source-chain configs
+and the onRamps they accept, and the RMN Remote curse state.
 
 Simulated: on Solana, the trust anchor. Nobody has the live committees' keys, so `startSvmFork` rewrites the owner of the
 CommitteeVerifier (2.0) in the forked state and calls its own `set_signer_config` to install the local committee for the
 EVM source chain, and does the same for the 1.6 OffRamp: it makes the payer the owner and calls the program's own
-`set_ocr_config` to install the local commit signers and transmitter, and the payer as the execution transmitter. On the EVM side, `routeForkFromSvm` replaces the live verifier's implementation with a no-op (the
-owner is impersonated), as `CCIPLocalSimulatorFork` does for EVM lanes, so the committee's signatures are not checked.
+`set_ocr_config` to install the local commit signers and transmitter, and the payer as the execution transmitter. On the
+EVM side, `routeForkFromSvm` impersonates the owner: on 2.0 it replaces the live verifier's implementation with a no-op,
+as `CCIPLocalSimulatorFork` does for EVM lanes, so the committee's signatures are not checked; on 1.6 it calls the
+OffRamp's own `setOCR3Configs` to install local commit signers, and commits a one-message root they sign.
 Only the forks' local state changes.
 
 The first calls on a fork fetch the live accounts they touch, so expect seconds rather than the milliseconds of local mode.
