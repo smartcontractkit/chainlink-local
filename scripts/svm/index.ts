@@ -64,7 +64,7 @@ export const PLACEHOLDER_OFFRAMP_2_0 = send20.PLACEHOLDER_OFFRAMP_2_0;
 export const NO_EXECUTION_EXECUTOR = send20.NO_EXECUTION_EXECUTOR;
 export type { SvmExtraArgsOptions } from "./extraArgs.ts";
 export type { ExampleReceiver } from "./exampleReceiver.ts";
-export type { EvmReceiptLike, RouteAllDelivery, RouteAllOptions, RouteAllResult, RetryToSvmResult, RouteFromSvmResult, RouteResult } from "./route.ts";
+export type { EvmReceiptLike, RouteAllDelivery, RouteAllOptions, RouteAllResult, RetryToSvmResult, RouteFromSvmOptions, RouteFromSvmResult, RouteResult } from "./route.ts";
 export type { SvmCluster, SvmForkOptions } from "./fork.ts";
 export type { EvmForkConnection, ExecuteOnEvmForkResult, SvmForkLane, SvmSend, SvmToEvmMessage } from "./forkEvm.ts";
 export type { DeliverEncodedOptions, DeliverOptions, DeliverResult, RetryOptions, RetryResult, StartOptions, SvmLocal } from "./local.ts";

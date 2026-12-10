@@ -69,6 +69,19 @@ contract RecordingReceiver is CCIPReceiver {
     }
 }
 
+/// @dev Needs ~660k gas: 30 fresh storage slots at 22.1k each.
+contract GasHungryReceiver is CCIPReceiver {
+    uint256[30] public slots;
+
+    constructor(address router) CCIPReceiver(router) {}
+
+    function _ccipReceive(Client.Any2EVMMessage memory) internal override {
+        for (uint256 i = 0; i < 30; ++i) {
+            slots[i] = i + 1;
+        }
+    }
+}
+
 /// @notice `CCIPLocalSvmLane.execute`: Solana -> EVM delivery on both lane versions. The subclasses fix the version.
 abstract contract CCIPLocalSvmLaneExecuteBase is Test {
     uint64 constant SOLANA = 16423721717087811551;
@@ -149,7 +162,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
 
         vm.expectEmit(true, true, true, true, address(lane));
         emit SvmMessageExecuted("id-data", SOLANA, address(receiver), true, "");
-        (bool success, bytes memory retData) = lane.execute(message);
+        (bool success, bytes memory retData) = lane.execute(message, 0);
 
         assertTrue(success);
         assertEq(retData.length, 0);
@@ -166,7 +179,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
     function test_routerEmitsMessageExecutedForTheLane() public {
         vm.expectEmit(false, false, false, false, address(router));
         emit CCIPLocalRouter.MessageExecuted("", SOLANA, address(lane), "");
-        lane.execute(_message("id-router"));
+        lane.execute(_message("id-router"), 0);
     }
 
     // ------------------------------------------------------------------ token
@@ -179,7 +192,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         message.data = "";
         message.gasLimit = 0;
 
-        (bool success,) = lane.execute(message);
+        (bool success,) = lane.execute(message, 0);
 
         assertTrue(success);
         assertEq(bnm.balanceOf(eoa), AMOUNT, "eoa got the token");
@@ -192,7 +205,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         message.data = "";
         message.gasLimit = 0;
 
-        (bool success,) = lane.execute(message);
+        (bool success,) = lane.execute(message, 0);
 
         assertTrue(success);
         assertEq(bnm.balanceOf(address(receiver)), AMOUNT);
@@ -202,7 +215,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
     function test_tokenAndData() public {
         _escrow(AMOUNT);
 
-        (bool success,) = lane.execute(_withToken(_message("id-both"), address(bnm), AMOUNT, 18));
+        (bool success,) = lane.execute(_withToken(_message("id-both"), address(bnm), AMOUNT, 18), 0);
 
         assertTrue(success);
         assertEq(receiver.calls(), 1);
@@ -219,7 +232,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         evm18.mint(address(lane), 10e18);
 
         // 1.5 tokens in Solana's 9 decimals.
-        (bool success,) = lane.execute(_withToken(_message("id-9-18"), address(evm18), 1_500_000_000, 9));
+        (bool success,) = lane.execute(_withToken(_message("id-9-18"), address(evm18), 1_500_000_000, 9), 0);
 
         assertTrue(success);
         assertEq(evm18.balanceOf(address(receiver)), 1.5e18, "scaled up to 18 decimals");
@@ -228,7 +241,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
 
     function test_decimalsScaling_18To18() public {
         _escrow(AMOUNT);
-        (bool success,) = lane.execute(_withToken(_message("id-18-18"), address(bnm), AMOUNT, 18));
+        (bool success,) = lane.execute(_withToken(_message("id-18-18"), address(bnm), AMOUNT, 18), 0);
         assertTrue(success);
         assertEq(bnm.balanceOf(address(receiver)), AMOUNT);
     }
@@ -236,7 +249,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
     function test_decimalsScaling_18To9RoundsDown() public {
         sol9.mint(address(lane), 10e9);
         // 1.999999999999999999 tokens in 18 decimals is 1.999999999 in 9.
-        (bool success,) = lane.execute(_withToken(_message("id-18-9"), address(sol9), 1_999_999_999_999_999_999, 18));
+        (bool success,) = lane.execute(_withToken(_message("id-18-9"), address(sol9), 1_999_999_999_999_999_999, 18), 0);
         assertTrue(success);
         assertEq(sol9.balanceOf(address(receiver)), 1_999_999_999);
     }
@@ -245,7 +258,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         _escrow(AMOUNT);
         ICCIPLocalSvmLane.SvmToEvmMessage memory message = _withToken(_message("id-empty"), address(bnm), AMOUNT, 0);
         message.extraData = "";
-        (bool success,) = lane.execute(message);
+        (bool success,) = lane.execute(message, 0);
         assertTrue(success);
         assertEq(bnm.balanceOf(address(receiver)), AMOUNT);
     }
@@ -254,7 +267,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         _escrow(AMOUNT);
         // 18 -> from 0 decimals: amount * 10^18 overflows uint256.
         (bool success, bytes memory retData) =
-            lane.execute(_withToken(_message("id-overflow"), address(bnm), type(uint256).max, 0));
+            lane.execute(_withToken(_message("id-overflow"), address(bnm), type(uint256).max, 0), 0);
         assertFalse(success);
         assertEq(bytes4(retData), ICCIPLocalSvmLane.OverflowDetected.selector);
     }
@@ -263,7 +276,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         _escrow(AMOUNT);
         ICCIPLocalSvmLane.SvmToEvmMessage memory message = _withToken(_message("id-bad"), address(bnm), AMOUNT, 18);
         message.extraData = hex"1234";
-        (bool success, bytes memory retData) = lane.execute(message);
+        (bool success, bytes memory retData) = lane.execute(message, 0);
         assertFalse(success);
         assertEq(bytes4(retData), ICCIPLocalSvmLane.InvalidRemoteChainDecimals.selector);
     }
@@ -272,7 +285,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         _escrow(AMOUNT - 1);
         ICCIPLocalSvmLane.SvmToEvmMessage memory message = _withToken(_message("id-small"), address(bnm), AMOUNT, 18);
 
-        (bool success, bytes memory retData) = lane.execute(message);
+        (bool success, bytes memory retData) = lane.execute(message, 0);
 
         assertFalse(success);
         assertEq(
@@ -284,7 +297,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
 
         // Fund the lane and retry.
         bnm.transfer(address(lane), 1);
-        (success,) = lane.execute(message);
+        (success,) = lane.execute(message, 0);
         assertTrue(success);
         assertEq(bnm.balanceOf(address(receiver)), AMOUNT);
     }
@@ -296,7 +309,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         receiver.setRevert(true);
         ICCIPLocalSvmLane.SvmToEvmMessage memory message = _withToken(_message("id-retry"), address(bnm), AMOUNT, 18);
 
-        (bool success, bytes memory retData) = lane.execute(message);
+        (bool success, bytes memory retData) = lane.execute(message, 0);
 
         assertFalse(success, "a receiver failure does not revert execute");
         assertEq(bytes4(retData), ICCIPLocalSvmLane.ReceiverError.selector);
@@ -308,7 +321,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         receiver.setRevert(false);
         vm.expectEmit(true, true, true, true, address(lane));
         emit SvmMessageExecuted("id-retry", SOLANA, address(receiver), true, "");
-        (success,) = lane.execute(message);
+        (success,) = lane.execute(message, 0);
 
         assertTrue(success);
         assertEq(uint8(_state("id-retry")), uint8(Internal.MessageExecutionState.SUCCESS));
@@ -319,7 +332,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
     function test_failureEmitsEventWithRevertData() public {
         receiver.setRevert(true);
         vm.recordLogs();
-        (, bytes memory retData) = lane.execute(_message("id-event"));
+        (, bytes memory retData) = lane.execute(_message("id-event"), 0);
         Vm.Log[] memory logs = vm.getRecordedLogs();
 
         bool found;
@@ -338,24 +351,24 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
     function test_failedAgainReverts() public {
         receiver.setRevert(true);
         ICCIPLocalSvmLane.SvmToEvmMessage memory message = _message("id-twice");
-        (bool success,) = lane.execute(message);
+        (bool success,) = lane.execute(message, 0);
         assertFalse(success);
         vm.expectPartialRevert(
             _version() == CCIPLocalRouter.SvmLaneVersion.V1_6
                 ? ICCIPLocalSvmLane.ExecutionError.selector
                 : ICCIPLocalSvmLane.NoStateProgressMade.selector
         );
-        lane.execute(message);
+        lane.execute(message, 0);
         assertEq(uint8(_state("id-twice")), uint8(Internal.MessageExecutionState.FAILURE));
     }
 
     function test_reExecutingASuccessReverts() public {
         ICCIPLocalSvmLane.SvmToEvmMessage memory message = _message("id-once");
-        lane.execute(message);
+        lane.execute(message, 0);
         vm.expectRevert(
             abi.encodeWithSelector(ICCIPLocalSvmLane.SkippedAlreadyExecutedMessage.selector, bytes32("id-once"))
         );
-        lane.execute(message);
+        lane.execute(message, 0);
         assertEq(receiver.calls(), 1);
     }
 
@@ -367,12 +380,102 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         ICCIPLocalSvmLane.SvmToEvmMessage memory message = _message("id-wrong");
         message.sourceChainSelector = LOCAL_EVM;
         vm.expectRevert(abi.encodeWithSelector(ICCIPLocalSvmLane.InvalidSourceChainSelector.selector, LOCAL_EVM));
-        lane.execute(message);
+        lane.execute(message, 0);
     }
 
     function test_executeSingleMessageIsSelfCallOnly() public {
         vm.expectRevert(ICCIPLocalSvmLane.CanOnlySelfCall.selector);
-        lane.executeSingleMessage(_message("id-self"));
+        lane.executeSingleMessage(_message("id-self"), 0);
+    }
+
+    // ------------------------------------------------------ gas limit override
+
+    function _hungry(bytes32 id) internal returns (ICCIPLocalSvmLane.SvmToEvmMessage memory message) {
+        message = _message(id);
+        message.receiver = address(new GasHungryReceiver(address(router)));
+        message.gasLimit = 300_000; // below the ~660k the receiver needs
+    }
+
+    function _invalidOverrideError(ICCIPLocalSvmLane.SvmToEvmMessage memory message, uint32 gasLimitOverride)
+        internal
+        pure
+        returns (bytes memory)
+    {
+        return _version() == CCIPLocalRouter.SvmLaneVersion.V1_6
+            ? abi.encodeWithSelector(
+                ICCIPLocalSvmLane.InvalidManualExecutionGasLimit.selector, SOLANA, message.messageId, gasLimitOverride
+            )
+            : abi.encodeWithSelector(
+                ICCIPLocalSvmLane.InvalidGasLimitOverride.selector, uint32(message.gasLimit), gasLimitOverride
+            );
+    }
+
+    function test_overrideZeroUsesTheMessageGasLimit() public {
+        ICCIPLocalSvmLane.SvmToEvmMessage memory message = _hungry("id-ov-zero");
+        (bool success, bytes memory retData) = lane.execute(message, 0);
+        assertFalse(success, "300k is not enough");
+        assertEq(retData, abi.encodeWithSelector(ICCIPLocalSvmLane.ReceiverError.selector, ""));
+        assertEq(uint8(_state("id-ov-zero")), uint8(Internal.MessageExecutionState.FAILURE));
+    }
+
+    function test_overrideAboveTheLimitIsUsedOnTheFirstAttempt() public {
+        ICCIPLocalSvmLane.SvmToEvmMessage memory message = _hungry("id-ov-first");
+        (bool success,) = lane.execute(message, 1_000_000);
+        assertTrue(success);
+        assertEq(GasHungryReceiver(message.receiver).slots(29), 30);
+        assertEq(uint8(_state("id-ov-first")), uint8(Internal.MessageExecutionState.SUCCESS));
+    }
+
+    function test_overrideRetriesAnOutOfGasFailure() public {
+        ICCIPLocalSvmLane.SvmToEvmMessage memory message = _hungry("id-ov-retry");
+        (bool success,) = lane.execute(message, 0);
+        assertFalse(success);
+        assertEq(uint8(_state("id-ov-retry")), uint8(Internal.MessageExecutionState.FAILURE));
+
+        (success,) = lane.execute(message, 1_000_000);
+        assertTrue(success);
+        assertEq(GasHungryReceiver(message.receiver).slots(29), 30);
+        assertEq(uint8(_state("id-ov-retry")), uint8(Internal.MessageExecutionState.SUCCESS));
+    }
+
+    function test_overrideEqualToTheLimitIsAllowed() public {
+        ICCIPLocalSvmLane.SvmToEvmMessage memory message = _message("id-ov-equal");
+        (bool success,) = lane.execute(message, uint32(message.gasLimit));
+        assertTrue(success);
+        assertEq(receiver.calls(), 1);
+    }
+
+    function test_revert_overrideBelowTheLimit() public {
+        ICCIPLocalSvmLane.SvmToEvmMessage memory message = _message("id-ov-low");
+        vm.expectRevert(_invalidOverrideError(message, 999_999));
+        lane.execute(message, 999_999);
+        assertEq(uint8(_state("id-ov-low")), uint8(Internal.MessageExecutionState.UNTOUCHED));
+        assertEq(receiver.calls(), 0);
+    }
+
+    function test_revert_overrideBelowTheLimitOnARetryKeepsFailure() public {
+        receiver.setRevert(true);
+        ICCIPLocalSvmLane.SvmToEvmMessage memory message = _message("id-ov-low-retry");
+        (bool success,) = lane.execute(message, 0);
+        assertFalse(success);
+
+        receiver.setRevert(false);
+        vm.expectRevert(_invalidOverrideError(message, 1));
+        lane.execute(message, 1);
+        assertEq(uint8(_state("id-ov-low-retry")), uint8(Internal.MessageExecutionState.FAILURE));
+        assertEq(receiver.calls(), 0);
+    }
+
+    function test_overrideDoesNotChangeTheTokenOnlyRule() public {
+        // Token-only is decided by the message's own limit (0 here): an override does not make the router call a receiver.
+        _escrow(AMOUNT);
+        ICCIPLocalSvmLane.SvmToEvmMessage memory message = _withToken(_message("id-ov-token"), address(bnm), AMOUNT, 18);
+        message.data = "";
+        message.gasLimit = 0;
+        (bool success,) = lane.execute(message, 500_000);
+        assertTrue(success);
+        assertEq(receiver.calls(), 0);
+        assertEq(bnm.balanceOf(address(receiver)), AMOUNT);
     }
 
     // -------------------------------------------------------------- round trip
@@ -409,7 +512,7 @@ abstract contract CCIPLocalSvmLaneExecuteBase is Test {
         message.receiver = back;
         message.data = "";
         message.gasLimit = 0;
-        (bool success,) = lane.execute(message);
+        (bool success,) = lane.execute(message, 0);
 
         assertTrue(success);
         assertEq(bnm.balanceOf(back), AMOUNT, "the execute released it");
@@ -430,7 +533,7 @@ contract CCIPLocalSvmLaneExecute20Test is CCIPLocalSvmLaneExecuteBase {
         message.receiver = address(ccvReceiver);
         message.finality = FinalityCodec.WAIT_FOR_SAFE_FLAG;
 
-        (bool success, bytes memory retData) = lane.execute(message);
+        (bool success, bytes memory retData) = lane.execute(message, 0);
 
         assertFalse(success);
         assertEq(
@@ -444,13 +547,13 @@ contract CCIPLocalSvmLaneExecute20Test is CCIPLocalSvmLaneExecuteBase {
         assertEq(ccvReceiver.latestMessageId(), bytes32(0), "receiver not called");
 
         ccvReceiver.setCCVConfig(new address[](0), new address[](0), 0, FinalityCodec.WAIT_FOR_SAFE_FLAG);
-        (success,) = lane.execute(message);
+        (success,) = lane.execute(message, 0);
         assertTrue(success);
         assertEq(ccvReceiver.latestMessageId(), "id-ftf");
     }
 
     function test_finalizedMessageIsAlwaysAllowed() public {
-        (bool success,) = lane.execute(_message("id-final"));
+        (bool success,) = lane.execute(_message("id-final"), 0);
         assertTrue(success);
     }
 
@@ -461,7 +564,7 @@ contract CCIPLocalSvmLaneExecute20Test is CCIPLocalSvmLaneExecuteBase {
         message.data = "";
         message.gasLimit = 0;
         message.finality = FinalityCodec.WAIT_FOR_SAFE_FLAG;
-        (bool success,) = lane.execute(message);
+        (bool success,) = lane.execute(message, 0);
         assertTrue(success);
     }
 
@@ -471,7 +574,7 @@ contract CCIPLocalSvmLaneExecute20Test is CCIPLocalSvmLaneExecuteBase {
         ICCIPLocalSvmLane.SvmToEvmMessage memory message = _message("id-threshold");
         message.receiver = address(ccvReceiver);
 
-        (bool success, bytes memory retData) = lane.execute(message);
+        (bool success, bytes memory retData) = lane.execute(message, 0);
 
         assertFalse(success);
         assertEq(retData, abi.encodeWithSelector(ICCIPLocalSvmLane.InvalidOptionalThreshold.selector, 1, 0));
@@ -491,7 +594,7 @@ contract CCIPLocalSvmLaneExecute16Test is CCIPLocalSvmLaneExecuteBase {
         message.receiver = address(ccvReceiver);
         message.finality = FinalityCodec.WAIT_FOR_SAFE_FLAG;
 
-        (bool success,) = lane.execute(message);
+        (bool success,) = lane.execute(message, 0);
 
         assertTrue(success, "the same message that fails on 2.0 is delivered");
         assertEq(ccvReceiver.latestMessageId(), "id-ftf16");

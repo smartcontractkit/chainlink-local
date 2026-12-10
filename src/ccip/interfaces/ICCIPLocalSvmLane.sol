@@ -102,6 +102,10 @@ interface ICCIPLocalSvmLane {
     error NoStateProgressMade(bytes32 messageId, bytes err);
     /// @dev Mirrors OffRamp 1.6.0 `ExecutionError`: a manual execution of a failed message failed again.
     error ExecutionError(bytes32 messageId, bytes err);
+    /// @dev Mirrors OffRamp 2.0 `InvalidGasLimitOverride`: a non-zero override below the message's gas limit.
+    error InvalidGasLimitOverride(uint32 messageGasLimit, uint32 gasLimitOverride);
+    /// @dev Mirrors OffRamp 1.6.0 `InvalidManualExecutionGasLimit`: a non-zero override below the message's gas limit.
+    error InvalidManualExecutionGasLimit(uint64 sourceChainSelector, bytes32 messageId, uint256 newLimit);
     /// @dev Mirrors `OffRamp.ReceiverError`.
     error ReceiverError(bytes err);
     /// @dev The lane's escrow holds less of `token` than the message releases. Fund it by sending the token to the
@@ -119,9 +123,15 @@ interface ICCIPLocalSvmLane {
     /// @dev A receiver or token failure does not revert: the state becomes FAILURE, `SvmMessageExecuted` carries the
     ///      revert data, and the whole attempt (token release included) is rolled back. A failed message can be
     ///      executed again; a succeeded one cannot.
+    /// @param message The message to deliver.
+    /// @param gasLimitOverride Gas limit for the receiver call, like the executor's override on the live OffRamps:
+    ///        0 uses `message.gasLimit`; a non-zero value below it reverts (`InvalidGasLimitOverride` on a 2.0 lane,
+    ///        `InvalidManualExecutionGasLimit` on a 1.6 lane) before any state change. Allowed on any attempt.
     /// @return success Whether the message was delivered.
     /// @return retData The revert data of a failed attempt.
-    function execute(SvmToEvmMessage calldata message) external returns (bool success, bytes memory retData);
+    function execute(SvmToEvmMessage calldata message, uint32 gasLimitOverride)
+        external
+        returns (bool success, bytes memory retData);
 
     /// @notice The execution state of a message: UNTOUCHED, SUCCESS or FAILURE (IN_PROGRESS only during `execute`).
     function getExecutionState(bytes32 messageId) external view returns (Internal.MessageExecutionState);
