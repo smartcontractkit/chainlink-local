@@ -160,8 +160,11 @@ jobs:
       ARBITRUM_SEPOLIA_RPC_URL: ${{ secrets.ARBITRUM_SEPOLIA_RPC_URL }}
       AVALANCHE_FUJI_RPC_URL: ${{ secrets.AVALANCHE_FUJI_RPC_URL }}
       BASE_SEPOLIA_RPC_URL: ${{ secrets.BASE_SEPOLIA_RPC_URL }}
+      BNB_TESTNET_RPC_URL: ${{ secrets.BNB_TESTNET_RPC_URL }}
       ETHEREUM_MAINNET_RPC_URL: ${{ secrets.ETHEREUM_MAINNET_RPC_URL }}
       ARBITRUM_MAINNET_RPC_URL: ${{ secrets.ARBITRUM_MAINNET_RPC_URL }}
+      BASE_MAINNET_RPC_URL: ${{ secrets.BASE_MAINNET_RPC_URL }}
+      BNB_MAINNET_RPC_URL: ${{ secrets.BNB_MAINNET_RPC_URL }}
       # Optional: without them the Solana fork tests use the public endpoints, which rate limit.
       SOLANA_DEVNET_RPC_URL: ${{ secrets.SOLANA_DEVNET_RPC_URL }}
       SOLANA_MAINNET_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
@@ -203,6 +206,6 @@ jobs:
         if: ${{ !cancelled() }}
         run: npm run test:svm-fork
 
-      - name: Solana fork tests with EVM forks (Sepolia -> devnet, Ethereum -> mainnet-beta)
+      - name: Solana fork tests with EVM forks
         if: ${{ !cancelled() }}
         run: npm run test:svm-fork-evm
