@@ -9,10 +9,12 @@ import anchor from "@anchor-lang/core";
 import { PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
 import { resolveArtifacts } from "./artifacts.ts";
 import { SEEDS, pda, selectorSeed } from "./constants.ts";
+import { ForkTokens } from "./forkTokens.ts";
 import { Local } from "./local.ts";
 import type { SvmLocal } from "./local.ts";
 import { CCIP_PROGRAMS } from "./programs.ts";
 import { SvmRuntime } from "./runtime.ts";
+import { Sender20 } from "./send20.ts";
 import { addressOf, sortedCommittee } from "./signatures.ts";
 import { COMMITTEE_SIZE, COMMITTEE_THRESHOLD, loadPrograms } from "./trust.ts";
 
@@ -115,8 +117,17 @@ async function assertReachable(rpcUrl: string, endpoint: string): Promise<void> 
  *
  * `deliver` and `deliverEncoded` work as on `startSvmLocal`, with the cluster's chain selector as destination and
  * its EVM chain (Sepolia on devnet, Ethereum on mainnet-beta) as default source; a message must come from the onRamp
- * the live OffRamp holds for that chain. Tokens and `send` are not supported on a fork. Deploy the example receiver
- * with `deployProgram`: it does not exist on the cluster.
+ * the live OffRamp holds for that chain. Deploy the example receiver with `deployProgram`: it does not exist on the
+ * cluster.
+ *
+ * `send` goes through the live Router to the cluster's EVM chain, with the live FeeQuoter and Router configuration
+ * untouched (no send setup runs), the live default executor, and the fee in native SOL. Tokens are the cluster's live
+ * mints only (classic SPL Token or Token-2022, e.g. CCIP-BnM on devnet): `send({ token })` needs the mint in the live
+ * token admin registry with a pool chain config for the EVM chain, and burns through the live pool. `mintTokens` and
+ * `createTokenAccount` write the wallet's token account with the `surfnet_setTokenAccount` cheatcode, the one
+ * cheatcode that is not the trust anchor: the cluster has no faucet, and only the pool can mint. `createBurnMintToken`,
+ * `linkToken` and `linkedMint` throw, and so does `deliver({ token })` (a live pool has no index from an EVM token to
+ * its mint): use `routeForkToSvm` or `deliverEncoded` for tokens that arrive.
  *
  * Throws if the cluster is unreachable or its OffRamp is not CCIP 2.x (CCIP 1.6 forks are not supported yet).
  */
@@ -137,7 +148,15 @@ export async function startSvmFork(options: SvmForkOptions): Promise<SvmLocal> {
     }
     const programs = loadPrograms(runtime, bundleDir);
     await takeOverCommitteeVerifier(runtime, programs, cluster.sourceChainSelector);
-    return new Local(runtime, bundleDir, programs, undefined, undefined, {
+    const tokens = new ForkTokens({
+      runtime,
+      router: programs.router,
+      routerId: new PublicKey(CCIP_PROGRAMS.ccip_router),
+      destChainSelector: cluster.sourceChainSelector,
+      cluster: options.cluster,
+    });
+    const sender = await Sender20.createFork(runtime, programs, bundleDir, tokens, cluster.sourceChainSelector);
+    return new Local(runtime, bundleDir, programs, tokens, sender, {
       chainSelector: cluster.chainSelector,
       defaultSourceChainSelector: cluster.sourceChainSelector,
     });

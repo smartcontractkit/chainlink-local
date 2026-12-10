@@ -6,10 +6,11 @@
 // (the 10 accounts the OffRamp expects, in a fixed order) are initialised with the payer as every authority; the
 // pool's remote config for the EVM chain names the EVM token, its pool and its decimals.
 //
-// Classic SPL Token only (no Token-2022), BurnMint pools only (no lock-and-release).
+// Local mints are classic SPL Token and BurnMint-only (no lock-and-release). The balance, account and mint helpers
+// below also work on Token-2022 mints (a live token such as devnet CCIP-BnM): the token program is the mint's owner.
 
 import anchor from "@anchor-lang/core";
-import { Keypair, PublicKey, SystemProgram } from "@solana/web3.js";
+import { Keypair, PublicKey, SystemProgram, type Connection } from "@solana/web3.js";
 import { keccak256 } from "ethers";
 import { readIdl, readProgram, type CcipVersion } from "./artifacts.ts";
 import { EVM_CHAIN_SELECTOR, SEEDS, pda, programDataAddress, selectorSeed } from "./constants.ts";
@@ -24,6 +25,7 @@ const { AnchorProvider, BN, Program, Wallet } = anchor;
 /** Program id of the BurnMint pool in both bundles (the binaries differ per version). */
 export const BURNMINT_POOL_PROGRAM = new PublicKey("41FGToCmdaWa1dgZLKFAjvmx6e6AjVTX7SVRibvsMGVB");
 export const TOKEN_PROGRAM = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+export const TOKEN_2022_PROGRAM = new PublicKey("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 const ASSOCIATED_TOKEN_PROGRAM = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 const DEFAULT_MINT_DECIMALS = 9;
 const DEFAULT_EVM_DECIMALS = 18;
@@ -105,8 +107,67 @@ const POOL_1_6_MISSING_TYPES = [
   ),
 ];
 
-export function associatedTokenAddress(mint: PublicKey, owner: PublicKey): PublicKey {
-  return pda([owner.toBuffer(), TOKEN_PROGRAM.toBuffer(), mint.toBuffer()], ASSOCIATED_TOKEN_PROGRAM);
+/** `tokenProgram` is the mint's owner: classic SPL Token (default) or Token-2022. */
+export function associatedTokenAddress(mint: PublicKey, owner: PublicKey, tokenProgram: PublicKey = TOKEN_PROGRAM): PublicKey {
+  return pda([owner.toBuffer(), tokenProgram.toBuffer(), mint.toBuffer()], ASSOCIATED_TOKEN_PROGRAM);
+}
+
+/** The token program that owns `mint`: Token-2022 when the mint account says so, else classic SPL Token. */
+export async function tokenProgramOf(connection: Connection, mint: PublicKey): Promise<PublicKey> {
+  const account = await connection.getAccountInfo(mint);
+  return account?.owner.equals(TOKEN_2022_PROGRAM) ? TOKEN_2022_PROGRAM : TOKEN_PROGRAM;
+}
+
+/** Creates the associated token account of `owner` for `mint` (empty), or returns the existing one untouched. */
+export async function createTokenAccount(runtime: SvmRuntime, mint: PublicKey, owner: PublicKey): Promise<PublicKey> {
+  const tokenProgram = await tokenProgramOf(runtime.connection, mint);
+  const account = associatedTokenAddress(mint, owner, tokenProgram);
+  if (!(await runtime.connection.getAccountInfo(account))) {
+    await runtime.setTokenAccount(owner, mint, { amount: 0 }, tokenProgram);
+  }
+  return account;
+}
+
+/** Balance of `owner`'s associated token account for `mint`, in the mint's smallest units. 0n when it does not exist. */
+export async function tokenBalance(runtime: SvmRuntime, mint: PublicKey, owner: PublicKey): Promise<bigint> {
+  const { connection } = runtime;
+  const account = associatedTokenAddress(mint, owner, await tokenProgramOf(connection, mint));
+  if (!(await connection.getAccountInfo(account))) return 0n;
+  return BigInt((await connection.getTokenAccountBalance(account)).value.amount);
+}
+
+/**
+ * Adds `amount` to the associated token account of `owner` (created if needed) with the `surfnet_setTokenAccount`
+ * cheatcode, and keeps the mint's supply able to cover it, since a burn needs that. `"add"` (local mints) adds
+ * `amount` to the supply; `"cover"` (live mints, whose supply is real) raises it only if it is below the new balance.
+ */
+export async function mintTokens(
+  runtime: SvmRuntime,
+  mint: PublicKey,
+  owner: PublicKey,
+  amount: bigint,
+  supplyPolicy: "add" | "cover",
+): Promise<PublicKey> {
+  if (!(mint instanceof PublicKey) || !(owner instanceof PublicKey)) throw new Error("mintTokens: mint and owner must be PublicKeys");
+  if (typeof amount !== "bigint" || amount < 0n || amount > MAX_UINT64) {
+    throw new Error(`mintTokens: amount must be a bigint in 0..2^64-1, got ${String(amount)}`);
+  }
+  const mintAccount = await runtime.connection.getAccountInfo(mint);
+  const isTokenMint =
+    !!mintAccount && (mintAccount.owner.equals(TOKEN_PROGRAM) || mintAccount.owner.equals(TOKEN_2022_PROGRAM)) && mintAccount.data.length >= MINT_ACCOUNT_BYTES;
+  if (!isTokenMint) throw new Error(`mintTokens: ${mint.toBase58()} is not a classic SPL Token mint or a Token-2022 mint on this chain`);
+  const tokenProgram = mintAccount.owner;
+  const currentSupply = mintAccount.data.readBigUInt64LE(MINT_SUPPLY_OFFSET);
+  const balance = (await tokenBalance(runtime, mint, owner)) + amount;
+  const supply = supplyPolicy === "add" ? currentSupply + amount : currentSupply < balance ? balance : currentSupply;
+  if (supply > MAX_UINT64 || balance > MAX_UINT64) throw new Error("mintTokens: the amount overflows the supply of the mint");
+  await runtime.setTokenAccount(owner, mint, { amount: balance }, tokenProgram);
+  if (supply !== currentSupply) {
+    const data = Buffer.from(mintAccount.data);
+    data.writeBigUInt64LE(supply, MINT_SUPPLY_OFFSET);
+    await runtime.setAccount(mint, { data });
+  }
+  return associatedTokenAddress(mint, owner, tokenProgram);
 }
 
 /** `abi.encode(uint8 decimals)`: the extra data a source pool attaches to a transfer. */
@@ -134,7 +195,22 @@ export interface TokenSupportContext {
   offRamp: PublicKey;
 }
 
-export class TokenSupport {
+/**
+ * What `Local` needs from its tokens: `TokenSupport` on the local chain, `ForkTokens` (forkTokens.ts) on a fork.
+ * `assertSendable` throws when `send({ token })` cannot send the mint; `resolve` serves `deliver({ token })`.
+ */
+export interface TokenOps {
+  createBurnMintToken(options?: { decimals?: number }): Promise<BurnMintToken>;
+  linkToken(token: { mint: PublicKey }, options: LinkTokenOptions): Promise<void>;
+  linkedMint(evmToken: string): PublicKey | undefined;
+  createTokenAccount(mint: PublicKey, owner: PublicKey): Promise<PublicKey>;
+  tokenBalance(mint: PublicKey, owner: PublicKey): Promise<bigint>;
+  mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey>;
+  assertSendable(mint: PublicKey): void | Promise<void>;
+  resolve(token: DeliverToken): ResolvedToken;
+}
+
+export class TokenSupport implements TokenOps {
   private readonly context: TokenSupportContext;
   private readonly ids: Record<string, PublicKey>;
   private readonly tokens = new Map<string, TokenState>();
@@ -243,21 +319,12 @@ export class TokenSupport {
     return this.links.get(String(evmToken).toLowerCase())?.mint;
   }
 
-  /** Creates the associated token account of `owner` for `mint` (empty), or returns the existing one untouched. */
-  async createTokenAccount(mint: PublicKey, owner: PublicKey): Promise<PublicKey> {
-    const account = associatedTokenAddress(mint, owner);
-    if (!(await this.context.runtime.connection.getAccountInfo(account))) {
-      await this.context.runtime.setTokenAccount(owner, mint, { amount: 0 });
-    }
-    return account;
+  createTokenAccount(mint: PublicKey, owner: PublicKey): Promise<PublicKey> {
+    return createTokenAccount(this.context.runtime, mint, owner);
   }
 
-  /** Balance of `owner`'s associated token account for `mint`, in the mint's smallest units. 0n when it does not exist. */
-  async tokenBalance(mint: PublicKey, owner: PublicKey): Promise<bigint> {
-    const { connection } = this.context.runtime;
-    const account = associatedTokenAddress(mint, owner);
-    if (!(await connection.getAccountInfo(account))) return 0n;
-    return BigInt((await connection.getTokenAccountBalance(account)).value.amount);
+  tokenBalance(mint: PublicKey, owner: PublicKey): Promise<bigint> {
+    return tokenBalance(this.context.runtime, mint, owner);
   }
 
   /** Whether `mint` is connected to an EVM token, which a send needs for its destination token address. */
@@ -265,28 +332,15 @@ export class TokenSupport {
     return this.tokens.get(mint?.toBase58())?.linked === true;
   }
 
-  /**
-   * Adds `amount` to the associated token account of `owner` (created if needed) and to the mint's supply: a burn
-   * needs the supply to cover it, and the token-account cheatcode does not touch the supply. Returns the account.
-   */
-  async mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey> {
-    if (!(mint instanceof PublicKey) || !(owner instanceof PublicKey)) throw new Error("mintTokens: mint and owner must be PublicKeys");
-    if (typeof amount !== "bigint" || amount < 0n || amount > MAX_UINT64) {
-      throw new Error(`mintTokens: amount must be a bigint in 0..2^64-1, got ${String(amount)}`);
+  assertSendable(mint: PublicKey): void {
+    if (!this.isLinked(mint)) {
+      throw new Error(`send: mint ${mint.toBase58()} is not linked to an EVM token; call createBurnMintToken and linkToken first`);
     }
-    const { runtime } = this.context;
-    const mintAccount = await runtime.connection.getAccountInfo(mint);
-    if (!mintAccount?.owner.equals(TOKEN_PROGRAM) || mintAccount.data.length !== MINT_ACCOUNT_BYTES) {
-      throw new Error(`mintTokens: ${mint.toBase58()} is not a classic SPL Token mint on this chain`);
-    }
-    const supply = mintAccount.data.readBigUInt64LE(MINT_SUPPLY_OFFSET) + amount;
-    const balance = (await this.tokenBalance(mint, owner)) + amount;
-    if (supply > MAX_UINT64 || balance > MAX_UINT64) throw new Error("mintTokens: the amount overflows the supply of the mint");
-    await runtime.setTokenAccount(owner, mint, { amount: balance });
-    const data = Buffer.from(mintAccount.data);
-    data.writeBigUInt64LE(supply, MINT_SUPPLY_OFFSET);
-    await runtime.setAccount(mint, { data });
-    return associatedTokenAddress(mint, owner);
+  }
+
+  /** Adds `amount` to `owner`'s token account and to the mint's supply: a burn needs the supply to cover it. */
+  mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey> {
+    return mintTokens(this.context.runtime, mint, owner, amount, "add");
   }
 
   /**
