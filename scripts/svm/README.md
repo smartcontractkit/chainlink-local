@@ -305,10 +305,10 @@ const all = await svm.sentMessages();                                           
 - Token amounts are in the mint's decimals. `extraData` is `abi.encode(uint8 mintDecimals)`: the EVM pool converts the
   amount to its own decimals, neither Solana lane does.
 - `data` is at most 600 bytes: a send is one Solana transaction (1,232 bytes).
-- What the EVM side lacks is stood in for. On 2.0 the Router needs a destination OffRamp address, which is
-  `PLACEHOLDER_OFFRAMP_2_0` (`0x0303...03`, exported); and the executor is `NO_EXECUTION_EXECUTOR` (the `NO_EXECUTION`
-  sentinel `0xeba517d2` + 28 zero bytes), so the real Executor program is not initialised and no executor fee is
-  charged. The one committee verifier is the CommitteeVerifier that also checks inbound messages.
+- What the EVM side lacks is stood in for. On 2.0 the Router needs a destination OffRamp address, which is a
+  placeholder (`0x0303...03`); and the executor is the `NO_EXECUTION` sentinel (`0xeba517d2` + 28 zero bytes), so the
+  real Executor program is not initialised and no executor fee is charged. The one committee verifier is the
+  CommitteeVerifier that also checks inbound messages.
 
 Real: the Router, FeeQuoter, RMN Remote (curse check and event authority) and, for a token, the BurnMint pool, the
 Router's token admin registry, the SPL `Approve` of the Router's fee billing signer and the burn; the lookup table
@@ -504,7 +504,7 @@ const tx = await hello.sendText(lane.solanaChainSelector, receiverProgramId.toBy
 });
 const [result] = await routeForkToSvm(svm, await tx.wait(), { provider: ethers.provider });
 
-// Solana -> EVM: a message from Solana (`svm.send`, or hand-built), run on the live OffRamp
+// Solana -> EVM: a message from Solana (what `svm.send` returns), run on the live OffRamp
 const [back] = await routeForkFromSvm(connection, message);   // { state, error?, gasLimit, evmTransactionHash, ... }
 if (back.state === "Failure") await routeForkFromSvm(connection, message, { gasLimitOverride: 1_000_000n });  // retry
 svm.stop();
@@ -514,7 +514,7 @@ svm.stop();
   `SOLANA_DEVNET_RPC_URL` / `SOLANA_MAINNET_RPC_URL`, else the cluster's public endpoint, which is rate limited: use
   your own for repeated runs. It fails after 10 s on an unreachable endpoint, and throws unless the live OffRamp reports
   CCIP 2.x. Its errors name only the endpoint's origin, because a provider URL often holds an API key.
-- It returns an `SvmFork` (an `SvmLocal` plus `deliverEvmMessage16`): `deliver`, `retry`, `deliverEncoded`,
+- It returns an `SvmFork` (an `SvmLocal` plus `deliverEvmMessage`): `deliver`, `retry`, `deliverEncoded`,
   `deployProgram`, `connection` and `stop` work as in local mode, and `svm.ccip.chainSelector` is the cluster's
   selector. `send` and the token helpers work too, with the limits below.
 - CCIP 1.6 lanes: the same fork also serves these EVM chains, through the live 1.6 OffRamp. Omit the selector for the 2.0
@@ -531,7 +531,7 @@ svm.stop();
   the live OffRamp holds for the chain and with the live next sequence number. A 1.6 `send` needs no setup either; it is
   out-of-order (nonce 0), as the live destination configs require, with the fee in native SOL. Tokens work as above, with
   `destChainSelector`: the live pool's chain config for that chain is used.
-- `svm.deliverEvmMessage16(message)` runs a CCIP 1.6 message as its EVM OnRamp emitted it (`EvmToSvmMessage16`: the
+- `svm.deliverEvmMessage(message)` runs a CCIP 1.6 message as its EVM OnRamp emitted it (`EvmToSvmMessage`: the
   `CCIPMessageSent` fields `messageId`, `sourceChainSelector`, `sequenceNumber`, `nonce`, `sender`, `data`, `receiver`,
   `extraArgs`, `tokenAmounts`). It commits a root with the message's own id and sequence number (which must be the one
   the live OffRamp expects next) and executes it with the compute units, accounts and token receiver of its
@@ -556,8 +556,8 @@ svm.stop();
   receipt sent nothing to Solana or `svm` forks the other cluster. `readSvmSends(receipt, { provider })` returns the
   messages without delivering them. Both need only an ethers `Provider` connected to the EVM fork. On a CCIP 1.6 lane
   the event is the 1.6 OnRamp's `CCIPMessageSent` (same emitter check); `readSvmSends` returns each send as an
-  `EvmToSvmMessage16` (`send.message`: ids, sequence number, sender, data, 32-byte receiver, raw `extraArgs`, token
-  amounts), and `routeForkToSvm` hands it to the Solana fork's `svm.deliverEvmMessage16`.
+  `EvmToSvmMessage` (`send.message`: ids, sequence number, sender, data, 32-byte receiver, raw `extraArgs`, token
+  amounts), and `routeForkToSvm` hands it to the Solana fork's `svm.deliverEvmMessage`.
 - `svm.deliverEncoded(encodedMessage, { computeUnits? })` executes a CCIP 2.0 message that is already encoded
   (`MessageV1`, as the OnRamp emits it). It also works in local mode, on 2.0 only.
 - `routeForkFromSvm(connection, messages, { gasLimitOverride? })` takes a Hardhat 3 `network.connect()` result with

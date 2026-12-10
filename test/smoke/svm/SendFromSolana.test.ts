@@ -3,13 +3,12 @@ import { after, before, describe, it } from "node:test";
 import { Keypair, LAMPORTS_PER_SOL, type PublicKey } from "@solana/web3.js";
 import { keccak256 } from "ethers";
 import {
-  NO_EXECUTION_EXECUTOR,
-  PLACEHOLDER_OFFRAMP_2_0,
   startSvmLocal,
   type BurnMintToken,
   type CcipVersion,
   type SvmLocal,
 } from "../../../scripts/svm/index.ts";
+import { NO_EXECUTION_EXECUTOR, PLACEHOLDER_OFFRAMP_2_0 } from "../../../scripts/svm/send20.ts";
 
 const VERSIONS: CcipVersion[] = ["2.0", "1.6"];
 const SVM_SELECTOR = 16423721717087811551n;

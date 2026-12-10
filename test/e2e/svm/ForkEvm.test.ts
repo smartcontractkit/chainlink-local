@@ -8,6 +8,7 @@ import { network } from "hardhat";
 import { PublicKey } from "@solana/web3.js";
 import { encodeMessage, encodeTokenTransfer } from "../../../scripts/svm/codec.ts";
 import { SVM_FORK_LANES, readSvmSends, routeForkFromSvm } from "../../../scripts/svm/forkEvm.ts";
+import type { SvmSentMessage } from "../../../scripts/svm/send.ts";
 import { svmExtraArgs } from "../../../scripts/svm/extraArgs.ts";
 
 const FORKS = [
@@ -58,8 +59,8 @@ async function messageBuilder(connection: Awaited<ReturnType<typeof connectFork>
     ["function getSourceChainConfig(uint64) view returns (tuple(address router, bool isEnabled, bytes[] onRamps, address[] defaultCCVs, address[] laneMandatedCCVs))"],
     provider,
   ).getSourceChainConfig(lane.solanaChainSelector);
-  return (receiver: string, overrides: Partial<Parameters<typeof encodeMessage>[0]> = {}) => ({
-    encodedMessage: encodeMessage({
+  return (receiver: string, overrides: Partial<Parameters<typeof encodeMessage>[0]> = {}): SvmSentMessage => {
+    const message = {
       sourceChainSelector: lane.solanaChainSelector,
       destChainSelector: lane.evmChainSelector,
       messageNumber: nextMessageNumber++,
@@ -72,8 +73,24 @@ async function messageBuilder(connection: Awaited<ReturnType<typeof connectFork>
       destBlob: new Uint8Array(0),
       data: toUtf8Bytes("hello evm"),
       ...overrides,
-    }),
-  });
+    };
+    const encodedMessage = encodeMessage(message);
+    return {
+      ccipVersion: "2.0",
+      signature: "",
+      messageId: keccak256(encodedMessage),
+      sourceChainSelector: message.sourceChainSelector,
+      destChainSelector: message.destChainSelector,
+      sequenceNumber: message.messageNumber,
+      nonce: 0n,
+      sender: message.sender,
+      receiver,
+      data: message.data,
+      gasLimit: BigInt(message.ccipReceiveGasLimit),
+      finality: "0x00000000",
+      encodedMessage,
+    };
+  };
 }
 
 for (const fork of FORKS) {
@@ -110,7 +127,7 @@ for (const fork of FORKS) {
 
       const [result] = await routeForkFromSvm(connection, message);
       assert.equal(result.state, "Success", result.error);
-      assert.equal(result.messageId, keccak256(message.encodedMessage));
+      assert.equal(result.messageId, keccak256(message.encodedMessage!));
       assert.equal(result.gasLimit, 200_000n);
       assert.equal(await receiver.messageCount(), 1n);
       assert.equal(await receiver.latestMessageId(), result.messageId);
@@ -173,7 +190,7 @@ for (const fork of FORKS) {
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { offRampAddress: getBytes(to) })]), /InvalidOffRamp/);
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { destChainSelector: 1n })]), /InvalidMessageDestChainSelector/);
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { sourceChainSelector: 1n })]), /source chain selector 1/);
-      await assert.rejects(routeForkFromSvm(connection, [good, {}]), /no encodedMessage/);
+      await assert.rejects(routeForkFromSvm(connection, [good, {} as SvmSentMessage]), /no encodedMessage/);
       assert.equal(await receiver.messageCount(), 0n, "no message ran");
     });
 
