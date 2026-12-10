@@ -202,14 +202,36 @@ for (const ccipVersion of VERSIONS) {
       assert.equal(await evmReceiver.messageCount(), before + 1n);
     });
 
-    it("names the gas limit when the receiver runs out of gas", async () => {
+    it("names the gas limit when the receiver runs out of gas, and routes it again with a gasLimitOverride", async () => {
+      const countBefore = await evmReceiver.messageCount();
       const sent = await svm.send({ sender: wallet, receiver: await evmReceiver.getAddress(), data: Buffer.from("too little gas"), gasLimit: 30_000n });
       const [result] = await routeFromSvm(svm, lane, sent);
       console.log(`[svm-result] out of gas@${ccipVersion}: ${result.error}`);
       assert.equal(result.state, "Failure");
       assert.equal(result.gasLimit, 30_000n);
       assert.equal(result.gasUsed, undefined);
-      assert.match(result.error ?? "", /ran out of gas or reverted without data \(gas limit 30000\).*raise the gas limit/);
+      assert.match(result.error ?? "", /ran out of gas or reverted without data \(gas limit 30000\).*route it again with \{ gasLimitOverride \} above 30000/);
+      assert.equal(await lane.getExecutionState(sent.messageId), FAILURE);
+
+      // An override below the message's limit is refused as the OffRamp does, and changes nothing.
+      await assert.rejects(routeFromSvm(svm, lane, sent, { gasLimitOverride: 10_000n }), /gasLimitOverride 10000 is below the gas limit 30000/);
+      assert.equal(await lane.getExecutionState(sent.messageId), FAILURE);
+      await assert.rejects(routeFromSvm(svm, lane, sent, { gasLimitOverride: -1n }), /gasLimitOverride must be a bigint/);
+      await assert.rejects(routeFromSvm(svm, lane, sent, { gasLimitOverride: 2n ** 32n }), /gasLimitOverride must be a bigint/);
+
+      const [retried] = await routeFromSvm(svm, lane, sent, { gasLimitOverride: 500_000n });
+      assert.equal(retried.state, "Success", retried.error);
+      assert.equal(retried.gasLimit, 500_000n, "the result reports the limit used");
+      assert.ok(retried.gasUsed !== undefined && retried.gasUsed > 30_000n && retried.gasUsed < 500_000n, `gasUsed ${retried.gasUsed}`);
+      assert.equal(await evmReceiver.messageCount(), countBefore + 1n);
+      assert.equal(await lane.getExecutionState(sent.messageId), SUCCESS);
+    });
+
+    it("uses a gasLimitOverride on the first attempt too", async () => {
+      const sent = await svm.send({ sender: wallet, receiver: await evmReceiver.getAddress(), data: Buffer.from("override first"), gasLimit: 30_000n });
+      const [result] = await routeFromSvm(svm, lane, sent, { gasLimitOverride: 500_000n });
+      assert.equal(result.state, "Success", result.error);
+      assert.equal(result.gasLimit, 500_000n);
     });
 
     it("returns Failure for a token the escrow cannot cover, and rolls the attempt back", async () => {
