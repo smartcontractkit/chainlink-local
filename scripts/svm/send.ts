@@ -16,7 +16,7 @@ import {
 import { pda } from "./constants.ts";
 import { describeFailure, sendForOutcome, writeLookupTable } from "./execution.ts";
 import type { SvmRuntime } from "./runtime.ts";
-import { TOKEN_PROGRAM, associatedTokenAddress, parseEvmAddress, type TokenSupport } from "./tokens.ts";
+import { associatedTokenAddress, parseEvmAddress, tokenProgramOf, type TokenOps } from "./tokens.ts";
 
 /** A message sent from the local Solana chain through the real Router, decoded from the event the Router emitted. */
 export interface SvmSentMessage {
@@ -101,7 +101,7 @@ export interface CheckedSend {
   token?: { mint: PublicKey; amount: bigint };
 }
 
-export function checkSendOptions(options: SvmSendOptions, tokens: TokenSupport): CheckedSend {
+export function checkSendOptions(options: SvmSendOptions): CheckedSend {
   const { sender, token } = options;
   if (!(sender?.publicKey instanceof PublicKey) || !(sender.secretKey instanceof Uint8Array)) {
     throw new Error("send: sender must be a Keypair");
@@ -120,11 +120,6 @@ export function checkSendOptions(options: SvmSendOptions, tokens: TokenSupport):
     if (typeof token.amount !== "bigint" || token.amount <= 0n || token.amount > MAX_UINT64) {
       throw new Error(`send: token.amount must be a bigint in 1..2^64-1 (mint decimals), got ${String(token.amount)}`);
     }
-    if (!tokens.isLinked(token.mint)) {
-      throw new Error(
-        `send: mint ${token.mint.toBase58()} is not linked to an EVM token; call createBurnMintToken and linkToken first`,
-      );
-    }
   }
   return { sender, receiver, data: Buffer.from(options.data ?? []), gasLimit, token };
 }
@@ -138,16 +133,16 @@ export function readUint256(bytes: ArrayLike<number>, order: "le" | "be"): bigin
   return BigInt("0x" + be.toString("hex"));
 }
 
-export abstract class SendSupport {
+export abstract class SendSupport<Tokens extends Pick<TokenOps, "assertSendable"> = TokenOps> {
   protected readonly runtime: SvmRuntime;
-  protected readonly tokens: TokenSupport;
+  protected readonly tokens: Tokens;
   protected readonly router: PublicKey;
   /** The PDA the Router bills fees and pulls tokens with: what the sender approves as delegate. */
   protected readonly billingSigner: PublicKey;
   /** Newest Router signature once the setup is done: later transactions are the ones `sentMessages()` looks at. */
   private baseline: string | undefined;
 
-  protected constructor(runtime: SvmRuntime, tokens: TokenSupport, router: PublicKey) {
+  protected constructor(runtime: SvmRuntime, tokens: Tokens, router: PublicKey) {
     this.runtime = runtime;
     this.tokens = tokens;
     this.router = router;
@@ -166,7 +161,8 @@ export abstract class SendSupport {
   }
 
   async send(options: SvmSendOptions): Promise<SvmSentMessage> {
-    const send = checkSendOptions(options, this.tokens);
+    const send = checkSendOptions(options);
+    if (send.token) await this.tokens.assertSendable(send.token.mint);
     const { runtime } = this;
     const { payer, connection } = runtime;
     const senderKey = send.sender.publicKey;
@@ -176,15 +172,17 @@ export abstract class SendSupport {
     const instruction = await this.buildSend(send);
     const instructions = [ComputeBudgetProgram.setComputeUnitLimit({ units: SEND_COMPUTE_UNITS })];
     if (send.token) {
-      // SPL Token `Approve` (tag 4): the Router's billing signer becomes the delegate that lets the pool burn.
+      // SPL Token `Approve` (tag 4; the same on Token-2022): the Router's billing signer becomes the delegate that lets
+      // the pool burn. The token program is the mint's owner.
+      const tokenProgram = await tokenProgramOf(connection, send.token.mint);
       const data = Buffer.alloc(9);
       data[0] = 4;
       data.writeBigUInt64LE(send.token.amount, 1);
       instructions.push(
         new TransactionInstruction({
-          programId: TOKEN_PROGRAM,
+          programId: tokenProgram,
           keys: [
-            { pubkey: associatedTokenAddress(send.token.mint, senderKey), isSigner: false, isWritable: true },
+            { pubkey: associatedTokenAddress(send.token.mint, senderKey, tokenProgram), isSigner: false, isWritable: true },
             { pubkey: this.billingSigner, isSigner: false, isWritable: false },
             { pubkey: senderKey, isSigner: true, isWritable: false },
           ],
