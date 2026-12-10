@@ -619,6 +619,9 @@ npm run test:svm-fork        # Solana devnet and mainnet-beta forks
 npm run test:svm-fork-evm    # with Hardhat forks; needs ETHEREUM_SEPOLIA_RPC_URL and ETHEREUM_MAINNET_RPC_URL
 ```
 
+Both read the variables from the environment or from a `.env` file in the repository root (the environment wins), so
+`SOLANA_DEVNET_RPC_URL` and `SOLANA_MAINNET_RPC_URL` there replace the rate-limited public endpoints.
+
 In CI they run in the manual "Fork tests" job of `test.yml` (run it from the Actions tab), with the RPC URLs from the
 repository secrets. `SOLANA_DEVNET_RPC_URL` and `SOLANA_MAINNET_RPC_URL` are optional there: without them the public
 Solana endpoints are used.
