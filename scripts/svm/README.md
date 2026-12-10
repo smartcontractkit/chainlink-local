@@ -538,7 +538,8 @@ svm.stop();
   `SVMExtraArgsV1`. `retryToSvm(svm, messageId)` and `svm.retry(messageId)` retry a failure.
 - Deploy your own receiver program with `svm.deployProgram`, as the cluster does not have it. Do not reuse the id of a
   program that already exists on the cluster: its state is live state.
-- `svm.send` goes through the live Router to the cluster's EVM chain (Sepolia on devnet, Ethereum on mainnet-beta). No
+- `svm.send` goes through the live Router to the cluster's 2.0 chain (Sepolia on devnet, Ethereum on mainnet-beta), or
+  to a 1.6 chain with `destChainSelector`. No
   send setup runs, so the live FeeQuoter and Router configuration is untouched, the live default executor applies, and
   the fee is the live one, in native SOL (fund the sender; paying in LINK is not supported). Tokens are the cluster's
   live mints only, classic SPL Token or Token-2022 (devnet CCIP-BnM is Token-2022). `send({ token })` needs the mint in
@@ -596,14 +597,17 @@ svm.stop();
 - `routeToSvm`, `routeFromSvm` and `routeAll` are for local mode. They read `CCIPLocalRouter` and `CCIPLocalSvmLane`,
   which a fork does not have.
 
-Real: on the EVM side, the live Router, OnRamp and fee, and for Solana -> EVM the live OffRamp and token pool. On Solana, the live CCIP 2.0 programs with their live
-configuration: the OffRamp's source-chain config and the onRamp it accepts, and the RMN Remote curse state.
+Real: on the EVM side, the live Router, OnRamp and fee, and for Solana -> EVM the live OffRamp (2.0 or 1.6) and token
+pool. On Solana, the live CCIP 2.0 and 1.6 programs with their live configuration: the OffRamps' source-chain configs
+and the onRamps they accept, and the RMN Remote curse state.
 
 Simulated: on Solana, the trust anchor. Nobody has the live committees' keys, so `startSvmFork` rewrites the owner of the
 CommitteeVerifier (2.0) in the forked state and calls its own `set_signer_config` to install the local committee for the
 EVM source chain, and does the same for the 1.6 OffRamp: it makes the payer the owner and calls the program's own
-`set_ocr_config` to install the local commit signers and transmitter, and the payer as the execution transmitter. On the EVM side, `routeForkFromSvm` replaces the live verifier's implementation with a no-op (the
-owner is impersonated), as `CCIPLocalSimulatorFork` does for EVM lanes, so the committee's signatures are not checked.
+`set_ocr_config` to install the local commit signers and transmitter, and the payer as the execution transmitter. On the
+EVM side, `routeForkFromSvm` impersonates the owner: on 2.0 it replaces the live verifier's implementation with a no-op,
+as `CCIPLocalSimulatorFork` does for EVM lanes, so the committee's signatures are not checked; on 1.6 it calls the
+OffRamp's own `setOCR3Configs` to install local commit signers, and commits a one-message root they sign.
 Only the forks' local state changes.
 
 The first calls on a fork fetch the live accounts they touch, so expect seconds rather than the milliseconds of local mode.

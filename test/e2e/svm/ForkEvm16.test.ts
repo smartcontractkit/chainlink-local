@@ -306,8 +306,3 @@ for (const fork of LANES) {
     }
   });
 }
-
-// Needs `svm.deliverEvmMessage16` of the Solana-side 1.6 fork, which lands separately.
-describe("fork EVM -> Solana, CCIP 1.6", () => {
-  it.todo("routeForkToSvm delivers a real send of a 1.6 lane to startSvmFork({ cluster: \"devnet\" }) (runs after the Solana-side 1.6 fork lands)");
-});

@@ -22,7 +22,8 @@ import {
   type Signer,
 } from "ethers";
 import { decodeMessage } from "./codec.ts";
-import type { DeliverResult, SvmLocal } from "./local.ts";
+import type { SvmFork } from "./fork.ts";
+import type { EvmToSvmMessage16 } from "./local16.ts";
 import { rememberDeliveredToSolana, type EvmReceiptLike, type RouteResult } from "./route.ts";
 import type { SvmSentMessage } from "./send.ts";
 
@@ -192,33 +193,6 @@ const RESOLVER = new Interface([
   "function applyInboundImplementationUpdates((bytes4 version, address verifier)[] implementations)",
 ]);
 
-/**
- * A CCIP 1.6 message sent from an EVM chain to Solana, as the OnRamp emitted it: what the Solana OffRamp of 1.6 takes
- * (`svm.deliverEvmMessage16`).
- */
-export interface EvmToSvmMessage16 {
-  messageId: string;
-  sourceChainSelector: bigint;
-  sequenceNumber: bigint;
-  nonce: bigint;
-  /** `0x` + 20 bytes. */
-  sender: string;
-  data: Uint8Array;
-  /** The 32-byte Solana receiver program. */
-  receiver: Uint8Array;
-  /** Raw `SVMExtraArgsV1`, including its 4-byte tag. */
-  extraArgs: Uint8Array;
-  tokenAmounts: {
-    /** `0x` + 20 bytes. */
-    sourcePoolAddress: string;
-    /** The 32-byte Solana mint. */
-    destTokenAddress: Uint8Array;
-    extraData: Uint8Array;
-    amount: bigint;
-    destExecData: Uint8Array;
-  }[];
-}
-
 /** A CCIP 1.6 message sent to Solana, as the OnRamp emitted it. */
 export interface SvmSend16 {
   ccipVersion: "1.6";
@@ -315,7 +289,7 @@ async function readSvmSends16(receipt: EvmReceiptLike, provider: Provider, lane:
  * result per message, with `evmMessageId` (equal to the Solana id on CCIP 2.0); `retryToSvm(svm, evmMessageId)` retries
  * a failure. Throws when the receipt sent nothing to Solana or `svm` forks another cluster.
  */
-export async function routeForkToSvm(svm: SvmLocal, receipt: EvmReceiptLike, options: { provider: Provider }): Promise<RouteResult[]> {
+export async function routeForkToSvm(svm: SvmFork, receipt: EvmReceiptLike, options: { provider: Provider }): Promise<RouteResult[]> {
   const lane = await svmForkLane(options.provider);
   if (svm.ccip.chainSelector !== lane.solanaChainSelector) {
     throw new Error(
@@ -330,9 +304,7 @@ export async function routeForkToSvm(svm: SvmLocal, receipt: EvmReceiptLike, opt
   const results: RouteResult[] = [];
   for (const send of sends) {
     if (send.ccipVersion === "1.6") {
-      const { deliverEvmMessage16 } = svm as unknown as { deliverEvmMessage16?: (message: EvmToSvmMessage16) => Promise<DeliverResult> };
-      if (!deliverEvmMessage16) throw new Error("routeForkToSvm: this Solana fork cannot deliver CCIP 1.6 messages (no svm.deliverEvmMessage16)");
-      const result = await deliverEvmMessage16.call(svm, send.message);
+      const result = await svm.deliverEvmMessage16(send.message);
       rememberDeliveredToSolana(svm, send.messageId, result.messageId);
       results.push({ ...result, evmMessageId: send.messageId });
       continue;
