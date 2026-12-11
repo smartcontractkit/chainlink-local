@@ -20,6 +20,9 @@ and this project adheres to
   testnet, Arbitrum, Base and BNB Chain on CCIP 1.6), `routeForkToSvm` delivers a real `ccipSend` and
   `routeForkFromSvm` a real Solana send, through the live programs on both sides. See "Fork mode" in
   `scripts/svm/README.md`.
+- Solana from Foundry projects: `evmForkConnection(provider)` runs `routeForkFromSvm` on an `anvil --fork-url` fork
+  through a plain ethers `JsonRpcProvider`, and a "Foundry" section in `scripts/svm/README.md` covers anvil with
+  `forge script`, `forge test --ffi` and fork mode, without Hardhat.
 
 ### Fixed
 
