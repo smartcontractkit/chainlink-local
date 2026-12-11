@@ -10,8 +10,11 @@ programs (OffRamp, Router, RMN Remote, FeeQuoter). The harness is imported from 
 In a Hardhat 3 project:
 
 ```sh
-npm i -D @chainlink/local @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0" "hardhat@^3.1.10" "@nomicfoundation/hardhat-ethers@^4.0.5"
+npm i -D @chainlink/local@0.3.2-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0" "hardhat@^3.1.10" "@nomicfoundation/hardhat-ethers@^4.0.5"
 ```
+
+Solana support is in beta, published under the `beta` npm tag from `0.3.2-beta`: a plain `npm i @chainlink/local`
+installs the stable release, which does not have `@chainlink/local/svm`.
 
 `@solana/surfpool`, `@solana/web3.js`, `@anchor-lang/core` and `ethers` are peer dependencies that
 `@chainlink/local/svm` needs; importing it without them throws an error that lists the missing ones. Hardhat and
@@ -65,8 +68,8 @@ Behind a proxy, run Node 22.21 or newer with `NODE_USE_ENV_PROXY=1` and `HTTPS_P
 ## CCIP versions
 
 `startSvmLocal({ ccipVersion })` picks the lane. `deliver()` and its result are the same. Pick the version of the lane
-you will use: Ethereum Sepolia -> Solana devnet and Ethereum -> Solana mainnet run CCIP 2.0; Arbitrum, Base, Avalanche
-and BNB Chain -> Solana mainnet run CCIP 1.6 (read from each Router's OnRamp on 4 Dec 2026).
+you will use: Ethereum Sepolia -> Solana devnet and Ethereum -> Solana mainnet run CCIP 2.0; Arbitrum, Base and BNB
+Chain -> Solana mainnet run CCIP 1.6 (read from each Router's OnRamp on 4 Dec 2026).
 
 | `ccipVersion` | Pinned release | Download |
 | --- | --- | --- |
@@ -622,7 +625,7 @@ Requirements: Foundry (`foundryup`; tested with 1.8.3), Node.js 22.18 or newer (
 package with its Solana peers, without Hardhat:
 
 ```sh
-npm i -D @chainlink/local @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0"
+npm i -D @chainlink/local@0.3.2-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0"
 ```
 
 In `foundry.toml`, set `libs = ["node_modules"]` and `evm_version = "cancun"`, plus `ffi = true` only for the
@@ -731,7 +734,7 @@ Real:
   - 2.0 lane (default): the Router 1.2 and OnRamp 2.0 checks for Solana (extra-args tag, 3,000,000 compute-unit cap,
     255 accounts, one token at most, 30,000-byte payload, 32-byte receiver) and nothing more.
   - 1.6 lane (`setSvmLaneVersion(1)`): the Router 1.2, OnRamp 1.6.0 and FeeQuoter 2.0.0 checks of the live 1.6
-    lanes to Solana (Arbitrum, Base, Avalanche, BNB Chain), in their order and with their errors: 400,000 compute
+    lanes to Solana (Arbitrum, Base, BNB Chain), in their order and with their errors: 400,000 compute
     units, 1,280 bytes (payload plus 32
     bytes per account and 2 fixed ones), at most 64 accounts, the writable bitmap, no accounts for a zero receiver, a
     token receiver when tokens are sent, one token at most.

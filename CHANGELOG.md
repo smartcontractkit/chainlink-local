@@ -6,14 +6,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.3.2-beta] - 11 December 2026
+
+Solana (SVM) support, in beta. Published under the `beta` npm tag: `npm install @chainlink/local@0.3.2-beta`, or
+`forge install smartcontractkit/chainlink-local@v0.3.2-beta`. No breaking changes since `0.3.1`.
+
+### Dependencies
+
+| Package                   | Version |
+| ------------------------- | ------- |
+| @chainlink/contracts-ccip | 2.0.0   |
+| @chainlink/contracts      | 1.5.0   |
 
 ### Added
 
 - Solana (SVM) support, imported from `@chainlink/local/svm`: messages and tokens between Solidity and Solana programs in
   both directions (`routeToSvm`, `routeFromSvm`, `routeAll`), on CCIP 2.0 and CCIP 1.6 lanes, with retry of failed
   messages, through the real CCIP Solana programs in a local Surfpool validator. It runs on macOS (arm64, x64) and Linux
-  x64 (glibc) and downloads the programs from their upstream releases on first use. Based on the prototype by `magiodev-cll` (`magiodev-cll/chainlink-local`, branch `feat/svm-local`). See `scripts/svm/README.md`.
+  x64 (glibc) and downloads the programs from their upstream releases on first use. Based on the prototype by
+  `magiodev-cll` (`magiodev-cll/chainlink-local`, branch `feat/svm-local`). See `scripts/svm/README.md`.
 - Solana fork mode: `startSvmFork` forks live Solana devnet or mainnet-beta and runs its CCIP 2.0 and 1.6 programs,
   including `svm.send` and the cluster's live tokens (such as CCIP-BnM on devnet). With a Hardhat 3 fork of an EVM
   chain of `SVM_FORK_LANES` (Ethereum Sepolia and Ethereum on CCIP 2.0; Arbitrum Sepolia, Base Sepolia, BNB Chain
@@ -1109,4 +1120,4 @@ to the tag.
 [0.3.0-beta.0]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.0-beta.0
 [0.3.0]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.0
 [0.3.1]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.1
-[Unreleased]: https://github.com/smartcontractkit/chainlink-local/compare/v0.3.1...HEAD
+[0.3.2-beta]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.2-beta
