@@ -7,7 +7,8 @@ import { describe, it } from "node:test";
 import { AbiCoder, Contract, ContractFactory, ZeroAddress, getAddress, getBytes, hexlify, keccak256, toUtf8Bytes, toUtf8String } from "ethers";
 import { network } from "hardhat";
 import { PublicKey } from "@solana/web3.js";
-import { SVM_FORK_LANES, readSvmSends, routeForkFromSvm, type SvmSentMessage16 } from "../../../scripts/svm/forkEvm.ts";
+import { SVM_FORK_LANES, readSvmSends, routeForkFromSvm } from "../../../scripts/svm/forkEvm.ts";
+import type { SvmSentMessage } from "../../../scripts/svm/send.ts";
 import { svmExtraArgs } from "../../../scripts/svm/extraArgs.ts";
 
 const LANES = [
@@ -71,10 +72,11 @@ async function messageBuilder(connection: Connection, lane: (typeof SVM_FORK_LAN
   }
   assert.ok(offRamp, "the Router has a 1.6 OffRamp for Solana");
   let sequenceNumber = (await offRamp.getSourceChainConfig(lane.solanaChainSelector)).minSeqNr as bigint;
-  const build = (receiver: string, overrides: Partial<SvmSentMessage16> = {}): SvmSentMessage16 => {
+  const build = (receiver: string, overrides: Partial<SvmSentMessage> = {}): SvmSentMessage => {
     const id = nextMessage++;
     return {
       ccipVersion: "1.6",
+      signature: "",
       messageId: keccak256(toUtf8Bytes(`solana message ${Date.now()} ${id}`)),
       sourceChainSelector: lane.solanaChainSelector,
       destChainSelector: lane.evmChainSelector,
@@ -84,6 +86,7 @@ async function messageBuilder(connection: Connection, lane: (typeof SVM_FORK_LAN
       receiver: getAddress(receiver),
       data: toUtf8Bytes("hello evm"),
       gasLimit: 200_000n,
+      finality: "0x00000000",
       ...overrides,
     };
   };
@@ -262,7 +265,7 @@ for (const fork of LANES) {
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { sequenceNumber: peekSequence() + 5n })]), /expects \d+ next.*InvalidInterval/);
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { sender: new Uint8Array(20) })]), /20-byte sender/);
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { nonce: 1n })]), /nonce 1/);
-      await assert.rejects(routeForkFromSvm(connection, [good, {} as SvmSentMessage16]), /not a CCIP 1.6 message/);
+      await assert.rejects(routeForkFromSvm(connection, [good, {} as SvmSentMessage]), /not a CCIP 1.6 message/);
       assert.equal(await receiver.messageCount(), 0n, "no message ran");
     });
 

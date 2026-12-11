@@ -57,9 +57,9 @@ const { BN } = anchor;
 
 /**
  * A CCIP 1.6 message from an EVM chain, with the fields its OnRamp emitted in `CCIPMessageSent` (`EVM2AnyRampMessage`).
- * `deliverEvmMessage16` of a fork runs it through the live OffRamp.
+ * `deliverEvmMessage` of a fork runs it through the live OffRamp.
  */
-export interface EvmToSvmMessage16 {
+export interface EvmToSvmMessage {
   /** `0x` + 32 bytes: the OnRamp's message id. */
   messageId: string;
   sourceChainSelector: bigint;
@@ -252,14 +252,14 @@ export class Local16 implements SvmLocal {
    * only a message that cannot be a CCIP 1.6 message to Solana throws. The sequence number has to be the one the live
    * OffRamp expects next from that source chain, else the commit fails.
    */
-  async deliverEvmMessage16(message: EvmToSvmMessage16): Promise<DeliverResult> {
-    if (!this.lane.fork) throw new Error("deliverEvmMessage16 is only available on startSvmFork");
+  async deliverEvmMessage(message: EvmToSvmMessage): Promise<DeliverResult> {
+    if (!this.lane.fork) throw new Error("deliverEvmMessage is only available on startSvmFork");
     if (message.nonce !== 0n) {
-      throw new Error(`deliverEvmMessage16: nonce is ${message.nonce}; a message to Solana is executed out of order, with nonce 0`);
+      throw new Error(`deliverEvmMessage: nonce is ${message.nonce}; a message to Solana is executed out of order, with nonce 0`);
     }
     const args = decodeSvmExtraArgs(message.extraArgs);
     const key = (bytes: Uint8Array, what: string) => {
-      if (bytes.length !== 32) throw new Error(`deliverEvmMessage16: ${what} must be 32 bytes, got ${bytes.length}`);
+      if (bytes.length !== 32) throw new Error(`deliverEvmMessage: ${what} must be 32 bytes, got ${bytes.length}`);
       return new PublicKey(bytes);
     };
     const isZero = (bytes: Uint8Array) => bytes.every((byte) => byte === 0);
@@ -275,8 +275,8 @@ export class Local16 implements SvmLocal {
       extraData: token.extraData,
       amount: token.amount,
     }));
-    if (tokenAmounts.length > 1) throw new Error("deliverEvmMessage16: a message with more than one token is not supported");
-    if (tokenAmounts.length === 1 && !tokenReceiver) throw new Error("deliverEvmMessage16: a message with a token needs extraArgs.tokenReceiver");
+    if (tokenAmounts.length > 1) throw new Error("deliverEvmMessage: a message with more than one token is not supported");
+    if (tokenAmounts.length === 1 && !tokenReceiver) throw new Error("deliverEvmMessage: a message with a token needs extraArgs.tokenReceiver");
 
     const { onRamp } = await this.laneState(message.sourceChainSelector);
     const record: Message16 = {

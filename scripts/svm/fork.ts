@@ -13,7 +13,7 @@ import { SEEDS, pda, selectorSeed } from "./constants.ts";
 import { ForkTokens, ForkTokens16 } from "./forkTokens.ts";
 import { Local } from "./local.ts";
 import type { DeliverEncodedOptions, DeliverOptions, DeliverResult, RetryOptions, RetryResult, SvmLocal } from "./local.ts";
-import { Local16, type EvmToSvmMessage16 } from "./local16.ts";
+import { Local16, type EvmToSvmMessage } from "./local16.ts";
 import { CCIP_PROGRAMS, CCIP_PROGRAMS_1_6 } from "./programs.ts";
 import { rememberDeliveredToSolana } from "./route.ts";
 import { SvmRuntime } from "./runtime.ts";
@@ -136,9 +136,10 @@ export interface SvmFork extends SvmLocal {
    * Runs a CCIP 1.6 message as its EVM OnRamp emitted it (`CCIPMessageSent`) through the live OffRamp: commits a
    * one-message root with the live onRamp, the message's id and sequence number, and executes it with the compute
    * units of its `extraArgs`. Recorded like a `deliver`, so `retry(messageId)` works. The message's source chain
-   * must be one of the cluster's CCIP 1.6 chains and its sequence number the one the live OffRamp expects next.
+   * must be one of the cluster's CCIP 1.6 chains and its sequence number the one the live OffRamp expects next. A
+   * message from the cluster's CCIP 2.0 chain throws: deliver it with `deliverEncoded`.
    */
-  deliverEvmMessage16(message: EvmToSvmMessage16): Promise<DeliverResult>;
+  deliverEvmMessage(message: EvmToSvmMessage): Promise<DeliverResult>;
 }
 
 /**
@@ -156,7 +157,7 @@ export interface SvmFork extends SvmLocal {
  * `deliver` and `deliverEncoded` work as on `startSvmLocal`, with the cluster's chain selector as destination. The
  * source is `sourceChainSelector`, by default the 2.0 chain; a CCIP 1.6 chain's selector runs the message through the
  * 1.6 OffRamp (`commit`, then `execute`), and `retry(messageId)` follows the lane the message was delivered on. A
- * message must come from the onRamp the live OffRamp holds for that chain. `deliverEvmMessage16` delivers a message as
+ * message must come from the onRamp the live OffRamp holds for that chain. `deliverEvmMessage` delivers a message as
  * an EVM OnRamp emitted it. A selector that is not one of the cluster's lanes throws and lists the supported chains.
  * Deploy your own receiver with `deployProgram`: the cluster does not have it.
  *
@@ -168,7 +169,7 @@ export interface SvmFork extends SvmLocal {
  * `createTokenAccount` write the wallet's token account with the `surfnet_setTokenAccount` cheatcode, the one
  * cheatcode that is not the trust anchor: the cluster has no faucet, and only the pool can mint. `createBurnMintToken`,
  * `linkToken` and `linkedMint` throw, and so does `deliver({ token })` (a live pool has no index from an EVM token to
- * its mint): use `routeForkToSvm`, `deliverEncoded` or `deliverEvmMessage16` for tokens that arrive.
+ * its mint): use `routeForkToSvm`, `deliverEncoded` or `deliverEvmMessage` for tokens that arrive.
  *
  * Throws if the cluster is unreachable or its CCIP 2.0 OffRamp is not 2.x.
  */
@@ -296,12 +297,12 @@ class SvmForkLanes implements SvmFork {
     return this.local20.deliverEncoded(encodedMessage, options);
   }
 
-  async deliverEvmMessage16(message: EvmToSvmMessage16): Promise<DeliverResult> {
-    const lane = this.laneOf(message.sourceChainSelector, "deliverEvmMessage16");
+  async deliverEvmMessage(message: EvmToSvmMessage): Promise<DeliverResult> {
+    const lane = this.laneOf(message.sourceChainSelector, "deliverEvmMessage");
     if (lane.ccipVersion !== "1.6") {
-      throw new Error(`deliverEvmMessage16: ${lane.chain} is a CCIP 2.0 lane on this fork; deliver its messages with deliverEncoded`);
+      throw new Error(`deliverEvmMessage: ${lane.chain} is a CCIP 2.0 lane on this fork; deliver its messages with deliverEncoded`);
     }
-    const result = await this.lanes16("deliverEvmMessage16").deliverEvmMessage16(message);
+    const result = await this.lanes16("deliverEvmMessage").deliverEvmMessage(message);
     this.delivered16.add(result.messageId);
     // The Solana id is the OnRamp's id, so `retryToSvm(svm, message.messageId)` finds it.
     rememberDeliveredToSolana(this, message.messageId, result.messageId);
