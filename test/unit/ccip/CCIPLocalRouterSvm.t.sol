@@ -377,8 +377,12 @@ contract CCIPLocalRouterSvmTest is Test {
         assertFalse(simulator.isChainSupported(1));
     }
 
-    function test_getSupportedTokensEmptyForSolana() public view {
-        assertEq(simulator.getSupportedTokens(SOLANA).length, 0);
-        assertEq(simulator.getSupportedTokens(LOCAL_EVM).length, 2);
+    function test_getSupportedTokensListsTheSimulatorTokensForSolana() public view {
+        address[] memory solana = simulator.getSupportedTokens(SOLANA);
+        address[] memory local = simulator.getSupportedTokens(LOCAL_EVM);
+        assertEq(solana.length, 2);
+        assertEq(solana[0], local[0]);
+        assertEq(solana[1], local[1]);
+        assertEq(simulator.getSupportedTokens(1).length, 0);
     }
 }
