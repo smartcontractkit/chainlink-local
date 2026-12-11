@@ -21,7 +21,8 @@ contract CCIPLocalSimulator {
     /// @notice The unique CCIP Chain Selector constant
     uint64 constant CHAIN_SELECTOR = 16015286601757825753;
 
-    /// @notice The CCIP Chain Selector of Solana (solana-devnet), a destination supported for messages only
+    /// @notice The CCIP Chain Selector of Solana (solana-devnet), a destination for messages and tokens through the router's
+    ///         Solana lane (`CCIPLocalSvmLane`)
     uint64 constant SOLANA_CHAIN_SELECTOR = 16423721717087811551;
 
     /// @notice The wrapped native token instance
@@ -121,8 +122,7 @@ contract CCIPLocalSimulator {
      * @return tokens - Returns a list of token addresses that are supported for cross-chain transfers by the simulator.
      */
     function getSupportedTokens(uint64 chainSelector) external view returns (address[] memory tokens) {
-        // Token transfers to Solana are not simulated, so no token is supported for it.
-        if (chainSelector != CHAIN_SELECTOR) {
+        if (!isChainSupported(chainSelector)) {
             return new address[](0);
         }
 
