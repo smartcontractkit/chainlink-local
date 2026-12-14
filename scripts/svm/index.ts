@@ -7,7 +7,7 @@
 import { assertSupportedPlatform } from "./platform.ts";
 
 /** Solana peer packages, with the version range the package is tested against. */
-export const SVM_PEER_PACKAGES = {
+const SVM_PEER_PACKAGES = {
   "@solana/surfpool": "1.7.0",
   "@solana/web3.js": "^1.98",
   "@anchor-lang/core": "^1.2",
@@ -46,7 +46,6 @@ const forkEvm = await import("./forkEvm.ts");
 const extraArgs = await import("./extraArgs.ts");
 const route = await import("./route.ts");
 const receiver = await import("./exampleReceiver.ts");
-const send20 = await import("./send20.ts");
 
 export const startSvmLocal = implementation.startSvmLocal;
 export const startSvmFork = fork.startSvmFork;
@@ -60,15 +59,13 @@ export const routeFromSvm = route.routeFromSvm;
 export const routeAll = route.routeAll;
 export const retryToSvm = route.retryToSvm;
 export const exampleReceiver = receiver.exampleReceiver;
-export const PLACEHOLDER_OFFRAMP_2_0 = send20.PLACEHOLDER_OFFRAMP_2_0;
-export const NO_EXECUTION_EXECUTOR = send20.NO_EXECUTION_EXECUTOR;
 export type { SvmExtraArgsOptions } from "./extraArgs.ts";
 export type { ExampleReceiver } from "./exampleReceiver.ts";
 export type { EvmReceiptLike, RouteAllDelivery, RouteAllOptions, RouteAllResult, RetryToSvmResult, RouteFromSvmOptions, RouteFromSvmResult, RouteResult } from "./route.ts";
 export type { SvmCluster, SvmFork, SvmForkOptions } from "./fork.ts";
-export type { EvmToSvmMessage16 } from "./local16.ts";
-export type { EvmForkConnection, RouteForkFromSvmMessage, RouteForkFromSvmOptions, RouteForkFromSvmResult, SvmForkLane, SvmSend, SvmSend16, SvmSend20, SvmSentMessage16 } from "./forkEvm.ts";
-export type { DeliverEncodedOptions, DeliverOptions, DeliverResult, RetryOptions, RetryResult, StartOptions, SvmLocal } from "./local.ts";
+export type { EvmToSvmMessage } from "./local16.ts";
+export type { EvmForkConnection, SvmForkLane, SvmSend } from "./forkEvm.ts";
+export type { DeliverEncodedOptions, DeliverOptions, DeliverResult, RetryOptions, RetryResult, SvmLocal, SvmLocalOptions } from "./local.ts";
 export type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 export type { CcipVersion } from "./artifacts.ts";
 export type { BurnMintToken, DeliverToken, LinkTokenOptions } from "./tokens.ts";

@@ -110,7 +110,7 @@ export interface RetryOptions {
   computeUnits?: number;
 }
 
-export interface StartOptions {
+export interface SvmLocalOptions {
   /**
    * Which CCIP lane the local Solana chain runs. "2.0" (default) deploys the CCIP 2.0 programs and delivers
    * through `execute_v2` with a CommitteeVerifier signature. "1.6" deploys the CCIP 1.6 programs and delivers
@@ -187,7 +187,7 @@ export interface SvmLocal {
 }
 
 /** Boots a Surfnet, deploys the pinned CCIP programs of `ccipVersion` (default "2.0") and initialises them with local keys. */
-export async function startSvmLocal(options: StartOptions = {}): Promise<SvmLocal> {
+export async function startSvmLocal(options: SvmLocalOptions = {}): Promise<SvmLocal> {
   const ccipVersion = options.ccipVersion ?? "2.0";
   if (ccipVersion === "1.6") return startSvmLocal16();
   if (ccipVersion !== "2.0") throw new Error(`startSvmLocal: ccipVersion must be "2.0" or "1.6", got ${JSON.stringify(ccipVersion)}`);

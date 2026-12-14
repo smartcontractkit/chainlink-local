@@ -10,7 +10,8 @@ import { readIdl, resolveArtifacts } from "../../../scripts/svm/artifacts.ts";
 import { decodeMessage, encodeDestBlob, encodeMessage } from "../../../scripts/svm/codec.ts";
 import { convertLegacyIdl } from "../../../scripts/svm/legacyIdl.ts";
 import { CCIP_PROGRAMS_1_6 } from "../../../scripts/svm/programs.ts";
-import { PLACEHOLDER_OFFRAMP_2_0, exampleReceiver, retryToSvm, startSvmFork, svmExtraArgs, type EvmToSvmMessage16, type SvmCluster, type SvmFork } from "../../../scripts/svm/index.ts";
+import { exampleReceiver, retryToSvm, startSvmFork, svmExtraArgs, type EvmToSvmMessage, type SvmCluster, type SvmFork } from "../../../scripts/svm/index.ts";
+import { PLACEHOLDER_OFFRAMP_2_0 } from "../../../scripts/svm/send20.ts";
 import { deployReceiver16 } from "./forkReceiver16.ts";
 
 const { AnchorProvider, Program, Wallet } = anchor;
@@ -286,9 +287,9 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
         assert.equal((await svm.retry(failed.messageId)).alreadyExecuted, true);
       });
 
-      it("deliverEvmMessage16 executes a message as an OnRamp emitted it, and retryToSvm knows it", async () => {
+      it("deliverEvmMessage executes a message as an OnRamp emitted it, and retryToSvm knows it", async () => {
         const messageId = keccak256(Buffer.from(`fork-test-evm-message-16:${cluster}`));
-        const message: EvmToSvmMessage16 = {
+        const message: EvmToSvmMessage = {
           messageId,
           sourceChainSelector: firstLane.selector,
           sequenceNumber: await nextSequence(firstLane.selector),
@@ -300,7 +301,7 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
           tokenAmounts: [],
         };
         const before = await readCounter16();
-        const result = await svm.deliverEvmMessage16(message);
+        const result = await svm.deliverEvmMessage(message);
         assert.equal(result.state, "Success", `${result.error}\n${result.logs.join("\n")}`);
         assert.equal(result.messageId, messageId);
         assert.equal(await readCounter16(), before + 1n);
@@ -310,17 +311,17 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
         assert.equal(await readCounter16(), before + 1n, "nothing ran again");
       });
 
-      it("deliverEvmMessage16 rejects a message that is not out-of-order, and a chain without a 1.6 lane", async () => {
+      it("deliverEvmMessage rejects a message that is not out-of-order, and a chain without a 1.6 lane", async () => {
         const message = { messageId: "0x" + "11".repeat(32), sourceChainSelector: firstLane.selector, sequenceNumber: 1n, nonce: 5n, sender: "0x" + "22".repeat(20), data: new Uint8Array(), receiver: new Uint8Array(32), extraArgs: getBytes(svmExtraArgs({ computeUnits: 0, accounts: [], writableBitmap: 0n })), tokenAmounts: [] };
-        await assert.rejects(svm.deliverEvmMessage16(message), /nonce is 5/);
-        await assert.rejects(svm.deliverEvmMessage16({ ...message, nonce: 0n, sourceChainSelector: sourceChainSelector }), /CCIP 2.0 lane/);
+        await assert.rejects(svm.deliverEvmMessage(message), /nonce is 5/);
+        await assert.rejects(svm.deliverEvmMessage({ ...message, nonce: 0n, sourceChainSelector: sourceChainSelector }), /CCIP 2.0 lane.*deliverEncoded/);
       });
 
-      it("delivers BnM through deliverEvmMessage16 with the live pool", async (t) => {
+      it("delivers BnM through deliverEvmMessage with the live pool", async (t) => {
         if (cluster !== "devnet") return t.skip("CCIP-BnM exists on devnet only");
         const tokenReceiver = Keypair.generate().publicKey;
         await svm.createTokenAccount(DEVNET_BNM, tokenReceiver);
-        const message: EvmToSvmMessage16 = {
+        const message: EvmToSvmMessage = {
           messageId: keccak256(Buffer.from("fork-test-evm-token-message-16")),
           sourceChainSelector: firstLane.selector,
           sequenceNumber: await nextSequence(firstLane.selector),
@@ -340,7 +341,7 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
             },
           ],
         };
-        const result = await svm.deliverEvmMessage16(message);
+        const result = await svm.deliverEvmMessage(message);
         assert.equal(result.state, "Success", `${result.error}\n${result.logs.join("\n")}`);
         assert.equal(await svm.tokenBalance(DEVNET_BNM, tokenReceiver), 10n ** 9n, "1 BnM, in the Solana mint's 9 decimals");
       });

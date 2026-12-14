@@ -147,7 +147,7 @@ export class ForkTokens16 extends ForkTokens {
 
   /** `deliver({ token })` needs a link the live pools do not have; the local accounts do not exist on a fork. */
   accounts16(): never {
-    throw new Error("deliver({ token }) is not supported on a fork: use deliverEvmMessage16 with the message's tokenAmounts");
+    throw new Error("deliver({ token }) is not supported on a fork: use deliverEvmMessage with the message's tokenAmounts");
   }
 
   private chainAccounts(mint: PublicKey, chainSelector: bigint, live: LiveToken): { pubkey: PublicKey; isWritable: boolean }[] {

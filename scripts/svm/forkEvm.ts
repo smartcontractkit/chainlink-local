@@ -23,8 +23,8 @@ import {
 } from "ethers";
 import { decodeMessage } from "./codec.ts";
 import type { SvmFork } from "./fork.ts";
-import type { EvmToSvmMessage16 } from "./local16.ts";
-import { rememberDeliveredToSolana, type EvmReceiptLike, type RouteResult } from "./route.ts";
+import type { EvmToSvmMessage } from "./local16.ts";
+import { rememberDeliveredToSolana, type EvmReceiptLike, type RouteFromSvmOptions, type RouteFromSvmResult, type RouteResult } from "./route.ts";
 import type { SvmSentMessage } from "./send.ts";
 
 /** A live lane between an EVM chain and a Solana cluster, on CCIP 2.0 or CCIP 1.6. */
@@ -198,7 +198,7 @@ export interface SvmSend16 {
   ccipVersion: "1.6";
   messageId: string;
   destChainSelector: bigint;
-  message: EvmToSvmMessage16;
+  message: EvmToSvmMessage;
   /** The OnRamp that emitted the event. */
   onRamp: string;
 }
@@ -259,7 +259,7 @@ async function readSvmSends16(receipt: EvmReceiptLike, provider: Provider, lane:
     const m = event.args.message;
     const receiver = getBytes(m.receiver as string);
     if (receiver.length !== 32) throw new Error(`readSvmSends: the receiver of message ${m.header.messageId} is ${receiver.length} bytes, not a 32-byte Solana address`);
-    const message: EvmToSvmMessage16 = {
+    const message: EvmToSvmMessage = {
       messageId: m.header.messageId as string,
       sourceChainSelector: m.header.sourceChainSelector as bigint,
       sequenceNumber: m.header.sequenceNumber as bigint,
@@ -285,7 +285,7 @@ async function readSvmSends16(receipt: EvmReceiptLike, provider: Provider, lane:
  * Fork mode, EVM -> Solana: delivers every message the transaction of `receipt` sent to Solana, on a Hardhat 3 fork of
  * a chain of `SVM_FORK_LANES`, to `svm` (`startSvmFork` of the matching cluster), in log order. On CCIP 2.0 each message
  * is the live OnRamp's own encoding (`readSvmSends`), run with `svm.deliverEncoded` and the compute-unit limit the OnRamp
- * encoded. On CCIP 1.6 each is the OnRamp's event (`EvmToSvmMessage16`), run with `svm.deliverEvmMessage16`. Returns one
+ * encoded. On CCIP 1.6 each is the OnRamp's event (`EvmToSvmMessage`), run with `svm.deliverEvmMessage`. Returns one
  * result per message, with `evmMessageId` (equal to the Solana id on CCIP 2.0); `retryToSvm(svm, evmMessageId)` retries
  * a failure. Throws when the receipt sent nothing to Solana or `svm` forks another cluster.
  */
@@ -304,7 +304,7 @@ export async function routeForkToSvm(svm: SvmFork, receipt: EvmReceiptLike, opti
   const results: RouteResult[] = [];
   for (const send of sends) {
     if (send.ccipVersion === "1.6") {
-      const result = await svm.deliverEvmMessage16(send.message);
+      const result = await svm.deliverEvmMessage(send.message);
       rememberDeliveredToSolana(svm, send.messageId, result.messageId);
       results.push({ ...result, evmMessageId: send.messageId });
       continue;
@@ -339,39 +339,6 @@ async function liveOffRamp(provider: Provider, lane: SvmForkLane): Promise<strin
 export interface EvmForkConnection {
   provider: { request(args: { method: string; params?: unknown[] }): Promise<unknown> };
   ethers: { provider: Provider; getSigner(address: string): Promise<Signer>; getSigners(): Promise<Signer[]> };
-}
-
-export interface RouteForkFromSvmOptions {
-  /**
-   * Gas limit of the receiver call, as `OffRamp.execute`'s `gasLimitOverride`. Default 0: the message's own limit. A
-   * non-zero value below the message's limit throws, as the OffRamp rejects it. Use it to retry a receiver that ran out of gas.
-   */
-  gasLimitOverride?: bigint;
-}
-
-/** A message of the live Solana Router of CCIP 1.6, as `svm.send` returns it (`SvmSentMessage` with `ccipVersion: "1.6"`). */
-export type SvmSentMessage16 = Pick<SvmSentMessage, "messageId" | "sourceChainSelector" | "destChainSelector" | "sequenceNumber" | "nonce" | "sender" | "receiver" | "data" | "gasLimit" | "token"> & {
-  ccipVersion: "1.6";
-};
-
-/** What `routeForkFromSvm` takes: on a CCIP 2.0 lane a message with its `encodedMessage`, on a CCIP 1.6 lane an `SvmSentMessage16`. */
-export type RouteForkFromSvmMessage = { encodedMessage?: Uint8Array; ccipVersion?: "2.0" } | SvmSentMessage16;
-
-export interface RouteForkFromSvmResult {
-  /** The message id: on CCIP 2.0 `keccak256(encodedMessage)`, on CCIP 1.6 the one the Solana Router emitted. */
-  messageId: string;
-  state: "Success" | "Failure";
-  /** The gas limit of the receiver call: `gasLimitOverride` when given, else the one the message asked for. */
-  gasLimit: bigint;
-  /** CCIP 1.6: the gas the OffRamp reports for the execution. CCIP 2.0: always `undefined`, the live OffRamp does not report it. */
-  gasUsed?: bigint;
-  /**
-   * For a Failure: the decoded reason, e.g. the receiver's revert reason. A receiver that reverts with no data (what
-   * running out of gas looks like) says so, names `gasLimit` and points at `gasLimitOverride`.
-   */
-  error?: string;
-  evmTransactionHash: string;
-  receipt: ContractTransactionReceipt;
 }
 
 /** Version tag of the verifier results this module passes: the ASCII of "FORK" in a `bytes4`. */
@@ -518,12 +485,13 @@ async function takeOverCcvs(connection: EvmForkConnection, ccvs: string[]): Prom
 
 /**
  * Fork mode, Solana -> EVM: executes messages sent from Solana on the live OffRamp of a Hardhat 3 fork of a chain of
- * `SVM_FORK_LANES`, as `CCIPLocalSimulatorFork` does for EVM lanes. The text below describes CCIP 2.0 lanes; for CCIP 1.6
- * lanes see `routeForkFromSvm16`.
+ * `SVM_FORK_LANES`, as `CCIPLocalSimulatorFork` does for EVM lanes. The text below describes CCIP 2.0 lanes. On a CCIP 1.6
+ * lane the live 1.6 OffRamp commits each message as a Merkle root of its own, signed by local OCR3 signers it is given,
+ * and executes it; a failed one is retried with `manuallyExecute`.
  *
  * - `connection`: the `network.connect()` result of the fork, with `hardhat-ethers`; its first signer sends the transactions.
- * - `messages`: one message, or an array, each with its `encodedMessage` (`SvmSentMessage` from `svm.send`, or hand-built
- *   with `encodeMessage`).
+ * - `messages`: one message, or an array, as `svm.send` returns it (`SvmSentMessage`). On CCIP 2.0 its `encodedMessage`
+ *   runs; on CCIP 1.6 it must have `ccipVersion: "1.6"`.
  *
  * The live OffRamp runs: the source chain, the onRamp, the OffRamp address and destination chain in the message, the
  * RMN curse, the execution state, the gas limit override, the token pool and the Router call to the receiver. The one
@@ -534,13 +502,14 @@ async function takeOverCcvs(connection: EvmForkConnection, ccvs: string[]): Prom
  * `gasLimitOverride`), for a readable error. Each runs with an explicit transaction gas of its limit plus 2,000,000
  * (an estimate undershoots, and the OffRamp would record a Failure). A receiver or token failure does not throw: it
  * returns `state: "Failure"`. Call again to retry, with `{ gasLimitOverride }` above the message's limit when the receiver
- * ran out of gas. A message already executed, or a retry that fails again, throws with the decoded reason.
+ * ran out of gas. A message already executed, or a retry that fails again, throws with the decoded reason. `gasUsed` is
+ * the gas the 1.6 OffRamp reports; it is `undefined` on CCIP 2.0, whose live OffRamp does not report it.
  */
 export async function routeForkFromSvm(
   connection: EvmForkConnection,
-  messages: RouteForkFromSvmMessage | RouteForkFromSvmMessage[],
-  options: RouteForkFromSvmOptions = {},
-): Promise<RouteForkFromSvmResult[]> {
+  messages: SvmSentMessage | SvmSentMessage[],
+  options: RouteFromSvmOptions = {},
+): Promise<RouteFromSvmResult[]> {
   const gasLimitOverride = options.gasLimitOverride ?? 0n;
   if (typeof gasLimitOverride !== "bigint" || gasLimitOverride < 0n || gasLimitOverride > MAX_GAS_LIMIT_OVERRIDE) {
     throw new Error(
@@ -593,7 +562,7 @@ export async function routeForkFromSvm(
   });
 
   const [sender] = await connection.ethers.getSigners();
-  const results: RouteForkFromSvmResult[] = [];
+  const results: RouteFromSvmResult[] = [];
   for (const { encodedMessage, messageId, decoded, gasLimit } of prepared) {
     const replay: ReplayContext = { router: lane.router, messageId, decoded };
     const raw = await provider.call({ to: offRampAddress, data: OFFRAMP.encodeFunctionData("getCCVsForMessage", [encodedMessage]) });
@@ -699,8 +668,8 @@ async function takeOverOcr3(connection: EvmForkConnection, offRamp: string, tran
   }
 }
 
-/** The `Any2EVMRampMessage` of an `SvmSentMessage16`, and the leaf of the Merkle tree that holds only it. */
-function anyToEvmMessage16(message: SvmSentMessage16, evmChainSelector: bigint, onRamp: string) {
+/** The `Any2EVMRampMessage` of a CCIP 1.6 `SvmSentMessage`, and the leaf of the Merkle tree that holds only it. */
+function anyToEvmMessage16(message: SvmSentMessage, evmChainSelector: bigint, onRamp: string) {
   const tokenAmounts = message.token
     ? [
         {
@@ -752,9 +721,9 @@ const reportContext16 = (digest: string): [string, string] => [digest, zeroPadVa
 async function routeForkFromSvm16(
   connection: EvmForkConnection,
   lane: SvmForkLane,
-  list: RouteForkFromSvmMessage[],
+  list: SvmSentMessage[],
   gasLimitOverride: bigint,
-): Promise<RouteForkFromSvmResult[]> {
+): Promise<RouteFromSvmResult[]> {
   const { provider } = connection.ethers;
   const offRampAddress = await liveOffRamp(provider, lane);
   const call = async (name: string, args: unknown[] = []) =>
@@ -817,7 +786,7 @@ async function routeForkFromSvm16(
   const transmitter = getAddress(await sender.getAddress());
   await takeOverOcr3(connection, offRampAddress, transmitter);
 
-  const results: RouteForkFromSvmResult[] = [];
+  const results: RouteFromSvmResult[] = [];
   for (const { message, body, leaf, tokenAmounts, committed, state } of prepared) {
     const messageId = message.messageId;
     const replay: ReplayContext = { router: lane.router, messageId, decoded: { sourceChainSelector: lane.solanaChainSelector, sender: message.sender, data: message.data, receiver: getBytes(message.receiver) } };
