@@ -14,6 +14,7 @@ import {
   type CcipVersion,
   type SvmLocal,
 } from "../../../scripts/svm/index.ts";
+import { exampleCcipReceiver } from "./helpers/exampleCcipReceiver.ts";
 
 const { AnchorProvider, Program, Wallet } = anchor;
 const SOLANA_SELECTOR = 16423721717087811551n;
@@ -143,6 +144,27 @@ for (const ccipVersion of VERSIONS) {
       } finally {
         fresh.stop();
       }
+    });
+
+    it("works after the receiver program is deployed, initialised and the sender approved", async () => {
+      // example_ccip_receiver is not deployed at startup, unlike test_ccip_receiver, and keeps a sender allowlist.
+      const allowlist = await exampleCcipReceiver(svm);
+      const evmSender = Buffer.alloc(20, 7);
+      const failed = await svm.deliver({
+        receiverProgram: allowlist.programId,
+        receiverAccounts: [allowlist.approvedSender(evmSender), allowlist.state],
+        sender: evmSender,
+        data: "sent before the receiver existed",
+      });
+      assert.equal(failed.state, "Failure");
+      assert.match(failed.error ?? "", new RegExp(`${allowlist.programId.toBase58()} is not deployed`));
+
+      await allowlist.deploy();
+      await allowlist.initialize();
+      await allowlist.approveSender(evmSender);
+      const retried = await svm.retry(failed.messageId);
+      assert.equal(retried.state, "Success", retried.error);
+      assert.equal(retried.messageId, failed.messageId);
     });
 
     it("a fresh deliver after a retry still works", async () => {
