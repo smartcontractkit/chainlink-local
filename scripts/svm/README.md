@@ -679,8 +679,9 @@ for (uint256 i; i < logs.length; ++i) {
 `routeToSvm(svm, { logs: [{ address: emitter, topics, data }] })` and writes only `abi.encode(success, counter, error)`
 as hex to stdout: forge decodes a hex stdout into bytes, so anything else printed there breaks the test.
 
-**Fork mode.** Fork the EVM chain with `anvil --fork-url <RPC URL>`, send through the live Router of
-`SVM_FORK_LANES[chainId]` (with `forge script --broadcast` or ethers), then:
+**Fork mode.** Fork the EVM chain with `anvil --fork-url <RPC URL> --hardfork <the chain's hardfork>` (`osaka` for
+Ethereum Sepolia and Ethereum), send through the live Router of `SVM_FORK_LANES[chainId]` (with
+`forge script --broadcast` or ethers), then:
 
 ```ts
 const provider = new JsonRpcProvider("http://127.0.0.1:8545", undefined, { cacheTimeout: -1 });
@@ -696,6 +697,10 @@ svm.stop();
 `evmForkConnection(provider)` gives `routeForkFromSvm` what it otherwise takes from a Hardhat connection: anvil's
 unlocked accounts as signers, and its `hardhat_impersonateAccount`, `hardhat_setBalance` and `evm_mine` methods. It
 throws unless the provider has `cacheTimeout: -1`. Both CCIP 2.0 and 1.6 lanes work.
+
+Pass `--hardfork`: anvil's default, `latest`, can be a hardfork the chain does not run yet, with other gas costs. On
+anvil 1.10, new storage costs far more under it, so a receiver that runs on the chain within its gas limit can run out
+of gas on the fork.
 
 Limits:
 

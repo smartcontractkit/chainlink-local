@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.2-beta] - 11 December 2026
+## [0.3.2-beta] - 14 December 2026
 
 Solana (SVM) support, in beta. Published under the `beta` npm tag: `npm install @chainlink/local@0.3.2-beta`, or
 `forge install smartcontractkit/chainlink-local@v0.3.2-beta`. No breaking changes since `0.3.1`.
