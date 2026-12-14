@@ -145,6 +145,21 @@ jobs:
 
           echo "✅ Manual branch validation passed"
 
+      - name: Check the tarball contains the Solana (SVM) build
+        run: |
+          # npm pack runs prepack (builds dist/svm) and postpack (restores remappings.txt), as npm publish does.
+          PACK_DIR="$(mktemp -d)"
+          npm pack --silent --pack-destination "$PACK_DIR"
+          TARBALL_FILES="$(tar -tzf "$PACK_DIR"/*.tgz)"
+          for required in package/dist/svm/index.js package/dist/svm/index.d.ts; do
+            if ! grep -qxF "$required" <<< "$TARBALL_FILES"; then
+              echo "❌ Tarball is missing $required"
+              exit 1
+            fi
+          done
+          git diff --exit-code -- remappings.txt
+          echo "✅ Tarball contains the Solana (SVM) build"
+
       - name: Publish stable release
         if: steps.release-type.outputs.type == 'stable'
         run: npm publish

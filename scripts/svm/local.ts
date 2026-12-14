@@ -94,6 +94,9 @@ export interface DeliverResult {
   error?: string;
 }
 
+/** What `svm.retry` returns: `alreadyExecuted: true` when the message had already succeeded and nothing ran. */
+export type RetryResult = DeliverResult & { alreadyExecuted?: boolean };
+
 export interface RetryOptions {
   /**
    * Compute-unit limit of the retry transaction, up to Solana's 1,400,000 (more throws). Default: the limit the
@@ -146,7 +149,7 @@ export interface SvmLocal {
    * (receiver state, a deployed program, `options.computeUnits`). A message that already succeeded is not executed
    * again: the result is `Success` with `alreadyExecuted: true`. Throws for an id this `SvmLocal` did not deliver.
    */
-  retry(messageId: string, options?: RetryOptions): Promise<DeliverResult & { alreadyExecuted?: boolean }>;
+  retry(messageId: string, options?: RetryOptions): Promise<RetryResult>;
   /**
    * Sends a message to an EVM address through the real Router (`ccip_send` on 1.6, `ccip_send_v2` on 2.0), paid in
    * native SOL, and returns it as the Router emitted it. Throws on misuse (an unlinked mint) and when the
@@ -310,7 +313,7 @@ class Local implements SvmLocal {
     return this.runExecution(id, record, computeUnits);
   }
 
-  async retry(messageId: string, options: RetryOptions = {}): Promise<DeliverResult & { alreadyExecuted?: boolean }> {
+  async retry(messageId: string, options: RetryOptions = {}): Promise<RetryResult> {
     const record = this.delivered.get(messageId);
     if (!record) throw new Error(`retry: message ${messageId} was not delivered by this SvmLocal`);
     const computeUnits = checkRetryComputeUnits(options.computeUnits, record.computeUnits);

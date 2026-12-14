@@ -36,7 +36,7 @@ import { CCIP_PROGRAMS_1_6, deployCcipPrograms } from "./programs.ts";
 import { SvmRuntime } from "./runtime.ts";
 import { Sender16 } from "./send16.ts";
 import type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
-import type { DeliverOptions, DeliverResult, RetryOptions, SvmLocal } from "./local.ts";
+import type { DeliverOptions, DeliverResult, RetryOptions, RetryResult, SvmLocal } from "./local.ts";
 import { TokenSupport, encodeDecimals, type BurnMintToken, type LinkTokenOptions } from "./tokens.ts";
 import {
   COMMIT_CONFIG_DIGEST,
@@ -249,7 +249,7 @@ class Local16 implements SvmLocal {
     return this.runExecution(messageId, record, computeUnits, false);
   }
 
-  async retry(messageId: string, options: RetryOptions = {}): Promise<DeliverResult & { alreadyExecuted?: boolean }> {
+  async retry(messageId: string, options: RetryOptions = {}): Promise<RetryResult> {
     const record = this.delivered.get(messageId);
     if (!record) throw new Error(`retry: message ${messageId} was not delivered by this SvmLocal`);
     const computeUnits = checkRetryComputeUnits(options.computeUnits, record.computeUnits);

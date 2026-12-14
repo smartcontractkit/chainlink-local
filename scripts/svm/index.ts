@@ -4,6 +4,8 @@
 // fails with a generic ERR_MODULE_NOT_FOUND before any code here runs, so the check below uses
 // `import.meta.resolve` (no module is loaded) and later modules must only be imported after it.
 
+import { assertSupportedPlatform } from "./platform.ts";
+
 /** Solana peer packages, with the version range the package is tested against. */
 export const SVM_PEER_PACKAGES = {
   "@solana/surfpool": "1.7.0",
@@ -32,6 +34,9 @@ function assertPeersInstalled(): void {
   );
 }
 
+// The runtime statically imports @solana/surfpool, whose native binary exists for a few platforms only; fail clearly
+// here instead of with "Cannot find module '@solana/surfpool-<platform>'".
+assertSupportedPlatform();
 assertPeersInstalled();
 
 // Loaded only now: a static `export ... from` would load @solana/web3.js before the check above.
@@ -52,8 +57,8 @@ export const PLACEHOLDER_OFFRAMP_2_0 = send20.PLACEHOLDER_OFFRAMP_2_0;
 export const NO_EXECUTION_EXECUTOR = send20.NO_EXECUTION_EXECUTOR;
 export type { SvmExtraArgsOptions } from "./extraArgs.ts";
 export type { ExampleReceiver } from "./exampleReceiver.ts";
-export type { EvmReceiptLike, RouteAllDelivery, RouteAllOptions, RouteAllResult, RouteFromSvmResult, RouteResult } from "./route.ts";
-export type { DeliverOptions, DeliverResult, RetryOptions, StartOptions, SvmLocal } from "./local.ts";
+export type { EvmReceiptLike, RouteAllDelivery, RouteAllOptions, RouteAllResult, RetryToSvmResult, RouteFromSvmResult, RouteResult } from "./route.ts";
+export type { DeliverOptions, DeliverResult, RetryOptions, RetryResult, StartOptions, SvmLocal } from "./local.ts";
 export type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 export type { CcipVersion } from "./artifacts.ts";
 export type { BurnMintToken, DeliverToken, LinkTokenOptions } from "./tokens.ts";

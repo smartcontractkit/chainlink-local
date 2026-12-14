@@ -108,6 +108,47 @@ jobs:
       - name: Run consumer smoke script
         run: bash .github/scripts/consumer-smoke.sh
 
+  svm-macos:
+    name: Solana (SVM) on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-latest is Apple silicon (arm64); macos-15-intel is x64. Surfpool ships a native build for both.
+        os: [macos-latest, macos-15-intel]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@908c540300062bd5a7e473851cdb4282204cee09 # v1.9.1
+        with:
+          version: ${{ env.FOUNDRY_VERSION }}
+
+      - name: Use Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Cache CCIP Solana program bundles
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/chainlink-local/svm
+          key: svm-artifacts-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/svm/artifacts.ts') }}
+
+      - name: npm ci
+        run: npm ci
+
+      - name: Solana (SVM) unit and smoke tests
+        run: npm run test:svm
+
+      - name: Run consumer smoke script
+        run: bash .github/scripts/consumer-smoke.sh
+
   fork:
     name: Fork tests (manual, needs RPC secrets)
     if: github.event_name == 'workflow_dispatch'
