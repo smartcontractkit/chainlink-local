@@ -206,7 +206,8 @@ export interface TokenOps {
   createTokenAccount(mint: PublicKey, owner: PublicKey): Promise<PublicKey>;
   tokenBalance(mint: PublicKey, owner: PublicKey): Promise<bigint>;
   mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey>;
-  assertSendable(mint: PublicKey): void | Promise<void>;
+  /** `destChainSelector`: the chain of a fork's CCIP 1.6 lane; absent = the default destination. */
+  assertSendable(mint: PublicKey, destChainSelector?: bigint): void | Promise<void>;
   resolve(token: DeliverToken): ResolvedToken;
 }
 

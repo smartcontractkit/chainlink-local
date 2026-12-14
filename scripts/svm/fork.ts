@@ -1,22 +1,29 @@
-// `startSvmFork()`: a Surfnet that forks live Solana devnet or mainnet-beta and runs the live CCIP 2.0 programs, with
-// the CommitteeVerifier taken over by local signers so that messages the local committee signs execute.
+// `startSvmFork()`: a Surfnet that forks live Solana devnet or mainnet-beta and runs the live CCIP programs: the
+// 2.0 lane, with the CommitteeVerifier taken over by local signers, and the cluster's CCIP 1.6 lanes, with the 1.6
+// OffRamp's OCR3 signers taken over, so that messages the local committee signs execute.
 //
-// Everything specific to a cluster (endpoint, chain selectors) and to the CCIP version found there is in this file,
-// so a CCIP 1.6 fork can be added next to `readOffRampVersion` without touching the callers.
+// Everything specific to a cluster (endpoint, chain selectors, which EVM chain is on which CCIP version) is in this
+// file. `SvmForkLanes` routes each call to the 2.0 or the 1.6 implementation by the EVM chain it names.
 
 import { createHash } from "node:crypto";
 import anchor from "@anchor-lang/core";
-import { PublicKey, SystemProgram, Transaction, TransactionInstruction } from "@solana/web3.js";
+import { PublicKey, SystemProgram, Transaction, TransactionInstruction, type Connection, type Keypair } from "@solana/web3.js";
 import { resolveArtifacts } from "./artifacts.ts";
 import { SEEDS, pda, selectorSeed } from "./constants.ts";
-import { ForkTokens } from "./forkTokens.ts";
+import { ForkTokens, ForkTokens16 } from "./forkTokens.ts";
 import { Local } from "./local.ts";
-import type { SvmLocal } from "./local.ts";
-import { CCIP_PROGRAMS } from "./programs.ts";
+import type { DeliverEncodedOptions, DeliverOptions, DeliverResult, RetryOptions, RetryResult, SvmLocal } from "./local.ts";
+import { Local16, type EvmToSvmMessage16 } from "./local16.ts";
+import { CCIP_PROGRAMS, CCIP_PROGRAMS_1_6 } from "./programs.ts";
+import { rememberDeliveredToSolana } from "./route.ts";
 import { SvmRuntime } from "./runtime.ts";
+import { Sender16 } from "./send16.ts";
 import { Sender20 } from "./send20.ts";
+import type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 import { addressOf, sortedCommittee } from "./signatures.ts";
+import type { BurnMintToken, LinkTokenOptions } from "./tokens.ts";
 import { COMMITTEE_SIZE, COMMITTEE_THRESHOLD, loadPrograms } from "./trust.ts";
+import { COMMIT_CONFIG_DIGEST, EXECUTION_CONFIG_DIGEST, F_1_6, committee16, loadPrograms16, type CcipPrograms16 } from "./trust16.ts";
 
 const { BN } = anchor;
 
@@ -31,59 +38,77 @@ export interface SvmForkOptions {
   rpcUrl?: string;
 }
 
-/** The live CCIP 2.0 lane of each cluster: the cluster's selector and the EVM chain messages come from. */
+/** An EVM chain with a live lane to the cluster, and the CCIP version that lane runs. */
+interface ForkLane {
+  chain: string;
+  selector: bigint;
+  ccipVersion: "2.0" | "1.6";
+}
+
+/**
+ * The live lanes of each cluster. The first CCIP 2.0 lane is the default of `deliver` and `send`. The OffRamp of
+ * CCIP 1.6 also holds stale source-chain entries for the 2.0 chains: they stay on 2.0.
+ */
 const CLUSTERS = {
   devnet: {
     publicRpcUrl: "https://api.devnet.solana.com",
     rpcUrlEnv: "SOLANA_DEVNET_RPC_URL",
     chainSelector: 16423721717087811551n,
-    /** Ethereum Sepolia. */
-    sourceChainSelector: 16015286601757825753n,
+    lanes: [
+      { chain: "Ethereum Sepolia", selector: 16015286601757825753n, ccipVersion: "2.0" },
+      { chain: "Arbitrum Sepolia", selector: 3478487238524512106n, ccipVersion: "1.6" },
+      { chain: "Base Sepolia", selector: 10344971235874465080n, ccipVersion: "1.6" },
+      { chain: "BNB Chain testnet", selector: 13264668187771770619n, ccipVersion: "1.6" },
+    ],
   },
   "mainnet-beta": {
     publicRpcUrl: "https://api.mainnet-beta.solana.com",
     rpcUrlEnv: "SOLANA_MAINNET_RPC_URL",
     chainSelector: 124615329519749607n,
-    /** Ethereum mainnet. */
-    sourceChainSelector: 5009297550715157269n,
+    lanes: [
+      { chain: "Ethereum", selector: 5009297550715157269n, ccipVersion: "2.0" },
+      { chain: "Arbitrum", selector: 4949039107694359620n, ccipVersion: "1.6" },
+      { chain: "Base", selector: 15971525489660198786n, ccipVersion: "1.6" },
+      { chain: "BNB Chain", selector: 11344663589394136015n, ccipVersion: "1.6" },
+    ],
   },
-} as const;
+} as const satisfies Record<SvmCluster, { publicRpcUrl: string; rpcUrlEnv: string; chainSelector: bigint; lanes: readonly ForkLane[] }>;
 
 /** Byte offset of the owner in the CommitteeVerifier `Config` account: 8-byte discriminator + 3 bytes of state. */
 const COMMITTEE_VERIFIER_OWNER_OFFSET = 11;
+/** Byte offset of the owner in the 1.6 OffRamp `Config` account. */
+const OFFRAMP_16_OWNER_OFFSET = 40;
 const CLOCK_SYSVAR = new PublicKey("SysvarC1ock11111111111111111111111111111111");
 
 /**
- * Version of a deployed CCIP program: calls its `type_version` instruction (returns "<name> <semver>" as return
- * data; the Clock sysvar is an account the instruction takes) in a simulation, so nothing is sent.
+ * Version of a deployed CCIP OffRamp: calls its `type_version` instruction (returns "<name> <semver>" as return data;
+ * 2.x takes the Clock sysvar as an account, 1.6 no account) in a simulation, so nothing is sent. Undefined when no
+ * program answers.
  */
-async function readOffRampVersion(runtime: SvmRuntime, endpoint: string): Promise<string> {
-  const offRamp = new PublicKey(CCIP_PROGRAMS.ccip_offramp);
+async function readOffRampVersion(runtime: SvmRuntime, endpoint: string, offRamp: PublicKey): Promise<string | undefined> {
   const { connection, payer } = runtime;
-  let returned: string | undefined;
   try {
-    const transaction = new Transaction({
-      feePayer: payer.publicKey,
-      recentBlockhash: (await connection.getLatestBlockhash()).blockhash,
-    }).add(
-      new TransactionInstruction({
-        programId: offRamp,
-        keys: [{ pubkey: CLOCK_SYSVAR, isSigner: false, isWritable: false }],
-        data: createHash("sha256").update("global:type_version").digest().subarray(0, 8),
-      }),
-    );
-    transaction.sign(payer);
-    const { value } = await connection.simulateTransaction(transaction);
-    // Borsh string: u32 length, then UTF-8.
-    const data = value.returnData ? Buffer.from(value.returnData.data[0], "base64") : undefined;
-    if (data && data.length >= 4) returned = data.subarray(4, 4 + data.readUInt32LE(0)).toString("utf8");
+    for (const keys of [[{ pubkey: CLOCK_SYSVAR, isSigner: false, isWritable: false }], []]) {
+      const transaction = new Transaction({
+        feePayer: payer.publicKey,
+        recentBlockhash: (await connection.getLatestBlockhash()).blockhash,
+      }).add(
+        new TransactionInstruction({
+          programId: offRamp,
+          keys,
+          data: createHash("sha256").update("global:type_version").digest().subarray(0, 8),
+        }),
+      );
+      transaction.sign(payer);
+      const { value } = await connection.simulateTransaction(transaction);
+      // Borsh string: u32 length, then UTF-8.
+      const data = value.returnData ? Buffer.from(value.returnData.data[0], "base64") : undefined;
+      if (data && data.length >= 4) return data.subarray(4, 4 + data.readUInt32LE(0)).toString("utf8");
+    }
   } catch (error) {
     throw new Error(`startSvmFork: could not read the OffRamp ${offRamp.toBase58()} through ${endpoint}: ${(error as Error).message}`);
   }
-  if (!returned) {
-    throw new Error(`startSvmFork: no CCIP OffRamp answered \`type_version\` at ${offRamp.toBase58()} through ${endpoint}`);
-  }
-  return returned;
+  return undefined;
 }
 
 /**
@@ -105,64 +130,229 @@ async function assertReachable(rpcUrl: string, endpoint: string): Promise<void> 
   }
 }
 
+/** A fork: an {@link SvmLocal} that also serves the cluster's CCIP 1.6 lanes. */
+export interface SvmFork extends SvmLocal {
+  /**
+   * Runs a CCIP 1.6 message as its EVM OnRamp emitted it (`CCIPMessageSent`) through the live OffRamp: commits a
+   * one-message root with the live onRamp, the message's id and sequence number, and executes it with the compute
+   * units of its `extraArgs`. Recorded like a `deliver`, so `retry(messageId)` works. The message's source chain
+   * must be one of the cluster's CCIP 1.6 chains and its sequence number the one the live OffRamp expects next.
+   */
+  deliverEvmMessage16(message: EvmToSvmMessage16): Promise<DeliverResult>;
+}
+
 /**
- * Forks `cluster` and returns it as an {@link SvmLocal} that runs the live CCIP 2.0 programs.
+ * Forks `cluster` and returns it as an {@link SvmFork} that runs the live CCIP programs: the cluster's CCIP 2.0 lane
+ * (Ethereum Sepolia on devnet, Ethereum on mainnet-beta) and its CCIP 1.6 lanes (Arbitrum Sepolia, Base Sepolia and
+ * BNB Chain testnet on devnet; Arbitrum, Base and BNB Chain on mainnet-beta).
  *
  * Nothing is deployed or initialised: the programs are the cluster's own, with their live configuration (including
- * the live source-chain config of the OffRamp and an uncursed RMN Remote). The one change is the trust anchor.
- * To make a message executable without the live committee, the fork takes over the CommitteeVerifier: it rewrites
- * the owner of its `Config` account to the local payer and then calls the program's own `set_signer_config` to
- * install the local committee as the signers of the cluster's EVM source chain. This only changes the fork's own
- * state; the cluster is never written to.
+ * the live source-chain configs of the OffRamps and an uncursed RMN Remote). The one change is the trust anchor. To
+ * make a message executable without the live committee, the fork takes over the signers: it rewrites the owner of the
+ * CommitteeVerifier `Config` (2.0) and of the 1.6 OffRamp `Config` to the local payer, then calls the programs' own
+ * `set_signer_config` and `set_ocr_config` to install the local committee. This only changes the fork's own state;
+ * the cluster is never written to.
  *
- * `deliver` and `deliverEncoded` work as on `startSvmLocal`, with the cluster's chain selector as destination and
- * its EVM chain (Sepolia on devnet, Ethereum on mainnet-beta) as default source; a message must come from the onRamp
- * the live OffRamp holds for that chain. Deploy the example receiver with `deployProgram`: it does not exist on the
- * cluster.
+ * `deliver` and `deliverEncoded` work as on `startSvmLocal`, with the cluster's chain selector as destination. The
+ * source is `sourceChainSelector`, by default the 2.0 chain; a CCIP 1.6 chain's selector runs the message through the
+ * 1.6 OffRamp (`commit`, then `execute`), and `retry(messageId)` follows the lane the message was delivered on. A
+ * message must come from the onRamp the live OffRamp holds for that chain. `deliverEvmMessage16` delivers a message as
+ * an EVM OnRamp emitted it. A selector that is not one of the cluster's lanes throws and lists the supported chains.
+ * Deploy your own receiver with `deployProgram`: the cluster does not have it.
  *
- * `send` goes through the live Router to the cluster's EVM chain, with the live FeeQuoter and Router configuration
- * untouched (no send setup runs), the live default executor, and the fee in native SOL. Tokens are the cluster's live
+ * `send` goes through the live Router to `destChainSelector` (default: the 2.0 chain), with the live FeeQuoter and
+ * Router configuration untouched (no send setup runs), and the fee in native SOL. A 1.6 send is out-of-order, as the
+ * live destination configs require (nonce 0); a 2.0 send uses the live default executor. Tokens are the cluster's live
  * mints only (classic SPL Token or Token-2022, e.g. CCIP-BnM on devnet): `send({ token })` needs the mint in the live
- * token admin registry with a pool chain config for the EVM chain, and burns through the live pool. `mintTokens` and
+ * token admin registry with a pool chain config for the chain, and burns through the live pool. `mintTokens` and
  * `createTokenAccount` write the wallet's token account with the `surfnet_setTokenAccount` cheatcode, the one
  * cheatcode that is not the trust anchor: the cluster has no faucet, and only the pool can mint. `createBurnMintToken`,
  * `linkToken` and `linkedMint` throw, and so does `deliver({ token })` (a live pool has no index from an EVM token to
- * its mint): use `routeForkToSvm` or `deliverEncoded` for tokens that arrive.
+ * its mint): use `routeForkToSvm`, `deliverEncoded` or `deliverEvmMessage16` for tokens that arrive.
  *
- * Throws if the cluster is unreachable or its OffRamp is not CCIP 2.x (CCIP 1.6 forks are not supported yet).
+ * Throws if the cluster is unreachable or its CCIP 2.0 OffRamp is not 2.x.
  */
-export async function startSvmFork(options: SvmForkOptions): Promise<SvmLocal> {
+export async function startSvmFork(options: SvmForkOptions): Promise<SvmFork> {
   const cluster = CLUSTERS[options.cluster];
   if (!cluster) throw new Error(`startSvmFork: cluster must be "devnet" or "mainnet-beta", got ${JSON.stringify(options.cluster)}`);
   const rpcUrl = options.rpcUrl ?? (process.env[cluster.rpcUrlEnv] || cluster.publicRpcUrl);
   // Only the origin is named in errors: provider endpoints often carry an API key in the path or query.
   const endpoint = new URL(rpcUrl).origin;
+  const defaultLane = cluster.lanes[0];
 
   await assertReachable(rpcUrl, endpoint);
   const bundleDir = await resolveArtifacts();
   const runtime = SvmRuntime.startFork(rpcUrl);
   try {
-    const version = await readOffRampVersion(runtime, endpoint);
+    const version = await readOffRampVersion(runtime, endpoint, new PublicKey(CCIP_PROGRAMS.ccip_offramp));
+    if (!version) {
+      throw new Error(`startSvmFork: no CCIP OffRamp answered \`type_version\` at ${CCIP_PROGRAMS.ccip_offramp} through ${endpoint}`);
+    }
     if (!/ 2\.\d+\.\d+/.test(version)) {
       throw new Error(`startSvmFork: the ${options.cluster} OffRamp reports "${version}"; only CCIP 2.x forks are supported`);
     }
     const programs = loadPrograms(runtime, bundleDir);
-    await takeOverCommitteeVerifier(runtime, programs, cluster.sourceChainSelector);
+    await takeOverCommitteeVerifier(runtime, programs, defaultLane.selector);
     const tokens = new ForkTokens({
       runtime,
       router: programs.router,
       routerId: new PublicKey(CCIP_PROGRAMS.ccip_router),
-      destChainSelector: cluster.sourceChainSelector,
+      destChainSelector: defaultLane.selector,
       cluster: options.cluster,
     });
-    const sender = await Sender20.createFork(runtime, programs, bundleDir, tokens, cluster.sourceChainSelector);
-    return new Local(runtime, bundleDir, programs, tokens, sender, {
+    const sender = await Sender20.createFork(runtime, programs, bundleDir, tokens, defaultLane.selector);
+    const local20 = new Local(runtime, bundleDir, programs, tokens, sender, {
       chainSelector: cluster.chainSelector,
-      defaultSourceChainSelector: cluster.sourceChainSelector,
+      defaultSourceChainSelector: defaultLane.selector,
     });
+
+    // The CCIP 1.6 OffRamp serves the other lanes. A cluster whose 1.6 OffRamp is not 1.6.x only has the 2.0 lane.
+    const version16 = await readOffRampVersion(runtime, endpoint, new PublicKey(CCIP_PROGRAMS_1_6.ccip_offramp));
+    let local16: Local16 | undefined;
+    if (version16 && / 1\.6\.\d+/.test(version16)) {
+      const programs16 = loadPrograms16(runtime, await resolveArtifacts({ ccipVersion: "1.6" }));
+      await takeOverOffRamp16(runtime, programs16);
+      const firstLane16 = cluster.lanes.find((lane) => lane.ccipVersion === "1.6")!;
+      const tokens16 = new ForkTokens16({
+        runtime,
+        router: programs.router,
+        routerId: new PublicKey(CCIP_PROGRAMS.ccip_router),
+        destChainSelector: firstLane16.selector,
+        cluster: options.cluster,
+      });
+      // The LINK mint the live Router and FeeQuoter validate every send against.
+      const { linkTokenMint } = await programs16.router.account.config.fetch(pda([Buffer.from(SEEDS.config)], new PublicKey(CCIP_PROGRAMS_1_6.ccip_router)));
+      const sender16 = await Sender16.createFork(runtime, programs16, tokens16, linkTokenMint);
+      local16 = new Local16(runtime, programs16, tokens16, sender16, { chainSelector: cluster.chainSelector, fork: true });
+    }
+    return new SvmForkLanes(local20, local16, options.cluster, cluster.lanes);
   } catch (error) {
     runtime.stop();
     throw error;
+  }
+}
+
+/** The 2.0 lane and the 1.6 lanes of one fork behind one {@link SvmLocal}: each call goes to the lane of the EVM chain it names. */
+class SvmForkLanes implements SvmFork {
+  readonly ccipVersion = "2.0" as const;
+  readonly connection: Connection;
+  readonly payer: Keypair;
+  readonly ccip: SvmLocal["ccip"];
+  /** Solana message ids that were delivered through the 1.6 lanes, for `retry`. */
+  private readonly delivered16 = new Set<string>();
+
+  private readonly local20: Local;
+  private readonly local16: Local16 | undefined;
+  private readonly cluster: SvmCluster;
+  private readonly lanes: readonly ForkLane[];
+
+  constructor(local20: Local, local16: Local16 | undefined, cluster: SvmCluster, lanes: readonly ForkLane[]) {
+    this.local20 = local20;
+    this.local16 = local16;
+    this.cluster = cluster;
+    this.lanes = lanes;
+    this.connection = local20.connection;
+    this.payer = local20.payer;
+    this.ccip = local20.ccip;
+  }
+
+  deployProgram(soPath: string, programId: PublicKey | string): Promise<void> {
+    return this.local20.deployProgram(soPath, programId);
+  }
+
+  createBurnMintToken(options?: { decimals?: number }): Promise<BurnMintToken> {
+    return this.local20.createBurnMintToken(options);
+  }
+
+  linkToken(token: { mint: PublicKey }, options: LinkTokenOptions): Promise<void> {
+    return this.local20.linkToken(token, options);
+  }
+
+  linkedMint(evmToken: string): PublicKey | undefined {
+    return this.local20.linkedMint(evmToken);
+  }
+
+  createTokenAccount(mint: PublicKey, owner: PublicKey): Promise<PublicKey> {
+    return this.local20.createTokenAccount(mint, owner);
+  }
+
+  tokenBalance(mint: PublicKey, owner: PublicKey): Promise<bigint> {
+    return this.local20.tokenBalance(mint, owner);
+  }
+
+  mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey> {
+    return this.local20.mintTokens(mint, owner, amount);
+  }
+
+  async deliver(options: DeliverOptions): Promise<DeliverResult> {
+    const lane = this.laneOf(options.sourceChainSelector ?? this.lanes[0].selector, "deliver");
+    if (lane.ccipVersion === "2.0") return this.local20.deliver(options);
+    const result = await this.lanes16("deliver").deliver({ ...options, sourceChainSelector: lane.selector });
+    this.delivered16.add(result.messageId);
+    return result;
+  }
+
+  deliverEncoded(encodedMessage: Uint8Array, options?: DeliverEncodedOptions): Promise<DeliverResult> {
+    return this.local20.deliverEncoded(encodedMessage, options);
+  }
+
+  async deliverEvmMessage16(message: EvmToSvmMessage16): Promise<DeliverResult> {
+    const lane = this.laneOf(message.sourceChainSelector, "deliverEvmMessage16");
+    if (lane.ccipVersion !== "1.6") {
+      throw new Error(`deliverEvmMessage16: ${lane.chain} is a CCIP 2.0 lane on this fork; deliver its messages with deliverEncoded`);
+    }
+    const result = await this.lanes16("deliverEvmMessage16").deliverEvmMessage16(message);
+    this.delivered16.add(result.messageId);
+    // The Solana id is the OnRamp's id, so `retryToSvm(svm, message.messageId)` finds it.
+    rememberDeliveredToSolana(this, message.messageId, result.messageId);
+    return result;
+  }
+
+  async retry(messageId: string, options?: RetryOptions): Promise<RetryResult> {
+    return this.delivered16.has(messageId) ? this.lanes16("retry").retry(messageId, options) : this.local20.retry(messageId, options);
+  }
+
+  async send(options: SvmSendOptions): Promise<SvmSentMessage> {
+    const lane = this.laneOf(options.destChainSelector ?? this.lanes[0].selector, "send");
+    if (lane.ccipVersion === "2.0") return this.local20.send(options);
+    return this.lanes16("send").send({ ...options, destChainSelector: lane.selector });
+  }
+
+  /** The messages of both lanes: the Router's transactions are read once per lane, then ordered by slot. */
+  async sentMessages(options?: SentMessagesOptions): Promise<SvmSentMessage[]> {
+    const lists = [await this.local20.sentMessages(options), ...(this.local16 ? [await this.local16.sentMessages(options)] : [])];
+    const messages = lists.flat();
+    if (lists.filter((list) => list.length > 0).length < 2) return messages;
+    const slots = new Map<string, number>();
+    for (const { signature } of messages) {
+      slots.set(signature, (await this.connection.getTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }))?.slot ?? 0);
+    }
+    return messages.sort((a, b) => slots.get(a.signature)! - slots.get(b.signature)!);
+  }
+
+  sendAndConfirm(transaction: Transaction, signers?: Keypair[]): Promise<string> {
+    return this.local20.sendAndConfirm(transaction, signers);
+  }
+
+  stop(): void {
+    this.local20.stop();
+  }
+
+  private laneOf(selector: bigint, action: string): ForkLane {
+    const lane = this.lanes.find((candidate) => candidate.selector === selector);
+    if (!lane || (lane.ccipVersion === "1.6" && !this.local16)) {
+      const supported = this.lanes
+        .filter((candidate) => candidate.ccipVersion === "2.0" || this.local16)
+        .map((candidate) => `${candidate.chain} (${candidate.selector}, CCIP ${candidate.ccipVersion})`)
+        .join(", ");
+      throw new Error(`${action}: chain selector ${selector} has no lane on the ${this.cluster} fork; supported chains: ${supported}`);
+    }
+    return lane;
+  }
+
+  private lanes16(action: string): Local16 {
+    if (!this.local16) throw new Error(`${action}: this fork has no CCIP 1.6 lanes`);
+    return this.local16;
   }
 }
 
@@ -199,4 +389,38 @@ async function takeOverCommitteeVerifier(
     })
     .instruction();
   await runtime.sendAndConfirm(new Transaction().add(instruction));
+}
+
+/**
+ * Makes the local payer the 1.6 OffRamp's owner and the local committee its commit signers (F = 1, the payer the only
+ * transmitter), and the payer the only transmitter of execution, with the program's own `set_ocr_config`.
+ */
+async function takeOverOffRamp16(runtime: SvmRuntime, programs: CcipPrograms16): Promise<void> {
+  const offRamp = new PublicKey(CCIP_PROGRAMS_1_6.ccip_offramp);
+  const config = pda([Buffer.from(SEEDS.config)], offRamp);
+  const account = await runtime.connection.getAccountInfo(config);
+  if (!account) throw new Error(`startSvmFork: the 1.6 OffRamp config ${config.toBase58()} does not exist on the cluster`);
+
+  const liveOwner: PublicKey = programs.offRamp.coder.accounts.decode("config", account.data).owner;
+  const data = Buffer.from(account.data);
+  if (!data.subarray(OFFRAMP_16_OWNER_OFFSET, OFFRAMP_16_OWNER_OFFSET + 32).equals(liveOwner.toBuffer())) {
+    throw new Error("startSvmFork: the 1.6 OffRamp config layout differs from the pinned IDL (owner is not at byte 40)");
+  }
+  runtime.payer.publicKey.toBuffer().copy(data, OFFRAMP_16_OWNER_OFFSET);
+  await runtime.setAccount(config, { data });
+
+  const authority = runtime.payer.publicKey;
+  const accounts = { config, state: pda([Buffer.from("state")], offRamp), authority };
+  const signers = committee16().map((key) => Array.from(Buffer.from(addressOf(key).slice(2), "hex")));
+  const transaction = new Transaction().add(
+    await programs.offRamp.methods
+      .setOcrConfig({ commit: {} }, { configDigest: [...COMMIT_CONFIG_DIGEST], f: F_1_6, n: 0, isSignatureVerificationEnabled: 0 }, signers, [authority])
+      .accounts(accounts)
+      .instruction(),
+    await programs.offRamp.methods
+      .setOcrConfig({ execution: {} }, { configDigest: [...EXECUTION_CONFIG_DIGEST], f: F_1_6, n: 0, isSignatureVerificationEnabled: 0 }, [], [authority])
+      .accounts(accounts)
+      .instruction(),
+  );
+  await runtime.sendAndConfirm(transaction);
 }

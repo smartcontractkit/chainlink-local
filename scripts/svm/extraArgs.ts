@@ -66,3 +66,32 @@ export function svmExtraArgs(options: SvmExtraArgsOptions): string {
   );
   return hexlify(concat([getBytes(SVM_EXTRA_ARGS_V1_TAG), getBytes(encoded)]));
 }
+
+export interface DecodedSvmExtraArgs {
+  computeUnits: number;
+  accountIsWritableBitmap: bigint;
+  allowOutOfOrderExecution: boolean;
+  /** 32 bytes; all zero for a message without tokens. */
+  tokenReceiver: Uint8Array;
+  /** 32 bytes each. */
+  accounts: Uint8Array[];
+}
+
+/** The inverse of {@link svmExtraArgs}: reads the tagged, ABI-encoded `SVMExtraArgsV1` (bytes or hex). Throws on another tag. */
+export function decodeSvmExtraArgs(extraArgs: Uint8Array | string): DecodedSvmExtraArgs {
+  const raw = getBytes(extraArgs);
+  if (hexlify(raw.subarray(0, 4)) !== SVM_EXTRA_ARGS_V1_TAG) {
+    throw new Error(`decodeSvmExtraArgs: expected the SVMExtraArgsV1 tag ${SVM_EXTRA_ARGS_V1_TAG}, got ${hexlify(raw.subarray(0, 4))}`);
+  }
+  const [[computeUnits, accountIsWritableBitmap, allowOutOfOrderExecution, tokenReceiver, accounts]] = AbiCoder.defaultAbiCoder().decode(
+    [SVM_EXTRA_ARGS_TYPE],
+    raw.subarray(4),
+  );
+  return {
+    computeUnits: Number(computeUnits),
+    accountIsWritableBitmap: accountIsWritableBitmap as bigint,
+    allowOutOfOrderExecution: allowOutOfOrderExecution as boolean,
+    tokenReceiver: getBytes(tokenReceiver as string),
+    accounts: (accounts as string[]).map((account) => getBytes(account)),
+  };
+}

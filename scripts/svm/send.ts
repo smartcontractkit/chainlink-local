@@ -65,6 +65,12 @@ export interface SvmSendOptions {
   gasLimit?: bigint;
   /** One token, linked with `linkToken`, taken from the sender's associated token account. `amount` in mint decimals. */
   token?: { mint: PublicKey; amount: bigint };
+  /**
+   * Fork mode only: the EVM chain to send to, on a CCIP 1.6 lane (Arbitrum Sepolia, Base Sepolia or BNB Chain testnet on
+   * devnet; Arbitrum, Base or BNB Chain on mainnet-beta). Default: the cluster's CCIP 2.0 chain (Ethereum Sepolia on
+   * devnet, Ethereum on mainnet-beta). Not used by `startSvmLocal`.
+   */
+  destChainSelector?: bigint;
 }
 
 export interface SentMessagesOptions {
@@ -99,6 +105,7 @@ export interface CheckedSend {
   data: Buffer;
   gasLimit: bigint;
   token?: { mint: PublicKey; amount: bigint };
+  destChainSelector?: bigint;
 }
 
 export function checkSendOptions(options: SvmSendOptions): CheckedSend {
@@ -121,7 +128,10 @@ export function checkSendOptions(options: SvmSendOptions): CheckedSend {
       throw new Error(`send: token.amount must be a bigint in 1..2^64-1 (mint decimals), got ${String(token.amount)}`);
     }
   }
-  return { sender, receiver, data: Buffer.from(options.data ?? []), gasLimit, token };
+  if (options.destChainSelector !== undefined && (typeof options.destChainSelector !== "bigint" || options.destChainSelector <= 0n || options.destChainSelector > MAX_UINT64)) {
+    throw new Error(`send: destChainSelector must be a bigint chain selector, got ${String(options.destChainSelector)}`);
+  }
+  return { sender, receiver, data: Buffer.from(options.data ?? []), gasLimit, token, destChainSelector: options.destChainSelector };
 }
 
 /** First 8 bytes of `sha256("event:<name>")`, the Anchor event discriminator. */
@@ -162,7 +172,7 @@ export abstract class SendSupport<Tokens extends Pick<TokenOps, "assertSendable"
 
   async send(options: SvmSendOptions): Promise<SvmSentMessage> {
     const send = checkSendOptions(options);
-    if (send.token) await this.tokens.assertSendable(send.token.mint);
+    if (send.token) await this.tokens.assertSendable(send.token.mint, send.destChainSelector);
     const { runtime } = this;
     const { payer, connection } = runtime;
     const senderKey = send.sender.publicKey;
