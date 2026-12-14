@@ -84,6 +84,14 @@ export class SvmRuntime {
     return new SvmRuntime(Surfnet.startWithConfig({ offline: true }));
   }
 
+  /**
+   * Boots a Surfnet that forks `remoteRpcUrl` lazily: an account or program is fetched from the remote the first time
+   * it is read, and every change stays local. Synchronous underneath, and it blocks for minutes if the remote is unreachable: check the endpoint first (`startSvmFork` does).
+   */
+  static startFork(remoteRpcUrl: string): SvmRuntime {
+    return new SvmRuntime(Surfnet.startWithConfig({ offline: false, remoteRpcUrl }));
+  }
+
   /** Frees the Surfnet's ports. Safe to call more than once. */
   stop(): void {
     // Close the connection's WebSocket first (web3.js keeps it private). A normal close (code 1000) stops its
