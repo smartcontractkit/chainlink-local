@@ -11,8 +11,8 @@ import {Client} from "@chainlink/contracts-ccip/contracts/libraries/Client.sol";
 import {Internal} from "@chainlink/contracts-ccip/contracts/libraries/Internal.sol";
 
 /// @notice With `SvmLaneVersion.V1_6`, Solana sends through `CCIPLocalRouter` must follow the CCIP 1.6 lane (Router 1.2 +
-///         OnRamp 1.6.0 + FeeQuoter 2.0.0, as on mainnet Ethereum -> Solana): same checks, same errors, same order, and
-///         the mainnet lane limits (1,400,000 compute units, 1,280 bytes).
+///         OnRamp 1.6.0 + FeeQuoter 2.0.0, as on Arbitrum, Base, Avalanche and BNB Chain -> Solana): same checks, same
+///         errors, same order, and the live 1.6 lane limits (400,000 compute units, 1,280 bytes).
 contract CCIPLocalRouterSvm16Test is Test {
     uint64 constant SOLANA = 16423721717087811551;
     uint64 constant LOCAL_EVM = 16015286601757825753;
@@ -212,9 +212,9 @@ contract CCIPLocalRouterSvm16Test is Test {
     }
 
     function test_happyPath_boundaries() public {
-        // 1,400,000 CU (the mainnet lane limit) and 37 accounts, all writable: with a 3-byte payload,
+        // 400,000 CU (the live 1.6 lane limit) and 37 accounts, all writable: with a 3-byte payload,
         // 3 + (37 + 2) * 32 = 1,251 bytes fits in 1,280. 38 accounts would not (1,283).
-        _send(_args(1_400_000, (uint64(1) << 37) - 1, 37));
+        _send(_args(400_000, (uint64(1) << 37) - 1, 37));
     }
 
     /// @dev 64 accounts pass the account-count check, but on this lane's 1,280 bytes they always exceed the size limit.
@@ -308,7 +308,7 @@ contract CCIPLocalRouterSvm16Test is Test {
 
     function test_revert_computeUnitsTooHigh() public {
         vm.expectRevert(CCIPLocalRouter.MessageComputeUnitLimitTooHigh.selector);
-        _send(_args(1_400_001, 0, 0));
+        _send(_args(400_001, 0, 0));
     }
 
     function test_revert_receiverNot32Bytes() public {
@@ -394,7 +394,7 @@ contract CCIPLocalRouterSvm16Test is Test {
 
     function test_order_computeUnitsBeforeReceiver() public {
         vm.expectRevert(CCIPLocalRouter.MessageComputeUnitLimitTooHigh.selector);
-        _send(_message(hex"1234", hex"c0ffee", Client._svmArgsToBytes(_args(1_400_001, 0, 0))));
+        _send(_message(hex"1234", hex"c0ffee", Client._svmArgsToBytes(_args(400_001, 0, 0))));
     }
 
     /// @dev In 1.6 the receiver is validated in getValidatedFee, before the fee is paid (2.0 checks it after).

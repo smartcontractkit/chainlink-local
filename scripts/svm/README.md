@@ -1,23 +1,72 @@
-# Try the Solana POC
+# Solana (SVM) support
 
-A Solidity contract sends a CCIP message to a Solana program. The message is delivered through the real CCIP Solana
-programs running in a local Surfnet: by default the CCIP 2.0 programs (OffRamp, Router, RMN Remote, FeeQuoter,
-CommitteeVerifier), or with `ccipVersion: "1.6"` the CCIP 1.6 programs (OffRamp, Router, RMN Remote, FeeQuoter).
+Chainlink Local can deliver CCIP messages and tokens between a Solidity contract and a Solana program, in both
+directions. A message is delivered through the real CCIP Solana programs running in a local Surfnet: by default the
+CCIP 2.0 programs (OffRamp, Router, RMN Remote, FeeQuoter, CommitteeVerifier), or with `ccipVersion: "1.6"` the CCIP 1.6
+programs (OffRamp, Router, RMN Remote, FeeQuoter). The harness is imported from `@chainlink/local/svm`.
+
+## Install
+
+In a Hardhat 3 project:
+
+```sh
+npm i -D @chainlink/local @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0" "hardhat@^3.1.10" "@nomicfoundation/hardhat-ethers@^4.0.5"
+```
+
+`@solana/surfpool`, `@solana/web3.js`, `@anchor-lang/core` and `ethers` are peer dependencies that
+`@chainlink/local/svm` needs; importing it without them throws an error that lists the missing ones. Hardhat and
+`@nomicfoundation/hardhat-ethers` are for the Solidity side of the examples below.
+
+Hardhat 3 compiles the simulator contracts from the package when you list them in `npmFilesToBuild`:
+
+```ts
+// hardhat.config.ts
+import { defineConfig } from "hardhat/config";
+import hardhatEthers from "@nomicfoundation/hardhat-ethers";
+
+export default defineConfig({
+  plugins: [hardhatEthers],
+  solidity: {
+    version: "0.8.24",
+    settings: { evmVersion: "cancun" },
+    npmFilesToBuild: [
+      "@chainlink/local/src/ccip/CCIPLocalSimulator.sol",
+      "@chainlink/local/src/ccip/CCIPLocalRouter.sol", // to reach the router by name with getContractAt
+      "@chainlink/local/src/ccip/CCIPLocalSvmLane.sol", // validates Solana-bound sends, see "Enable Solana sends on the router"
+      "@chainlink/local/src/ccip/BurnMintERC677Helper.sol", // CCIP-BnM, only for tokens
+    ],
+  },
+});
+```
 
 ## Requirements
 
-- Node.js 22.18 or newer (the tests are TypeScript files run by `node --test`).
-- macOS or Linux x64.
-- The git submodules in `lib/`, which the Solidity build reads: clone with `git clone --recurse-submodules`, or run
-  `git submodule update --init --recursive` in an existing checkout. A project that installs `@chainlink/local` from
-  npm does not need them.
-- The first run of each CCIP version downloads its pinned Solana programs (SHA-256 verified) into
-  `~/.cache/chainlink-local/svm`. Set `CHAINLINK_LOCAL_SVM_ARTIFACTS` (2.0) or `CHAINLINK_LOCAL_SVM_ARTIFACTS_1_6`
-  (1.6) to an extracted bundle to skip the download, and `CHAINLINK_LOCAL_SVM_OFFLINE=1` to forbid it.
+- Node.js 22 or newer; 22.18 or newer to run `.ts` test files directly with `node --test`.
+- ESM only: `import { startSvmLocal } from "@chainlink/local/svm"`. There is no CommonJS build, so `require` does not work.
+- macOS (arm64, x64) and Linux x64 (glibc). Windows, Linux arm64 and Alpine/musl are not supported, because the Surfpool
+  validator has no native build for them.
+- Network access on the first run of each CCIP version, or a local copy of the programs (see "Runtime downloads").
+
+## Runtime downloads
+
+The CCIP Solana programs are not part of the npm package. The first run of each CCIP version downloads that version's
+pinned release (see "CCIP versions"), checks its SHA-256 and extracts it into `~/.cache/chainlink-local/svm`; later runs
+use the cache. The programs come from their upstream repositories (`smartcontractkit/chainlink-ccip-solana` and
+`smartcontractkit/chainlink-ccip`) and are under those repositories' licenses.
+
+| Environment variable | Effect |
+| --- | --- |
+| `CHAINLINK_LOCAL_SVM_ARTIFACTS` | Path of an extracted CCIP 2.0 bundle (a directory that contains `target/deploy`); skips the download. |
+| `CHAINLINK_LOCAL_SVM_ARTIFACTS_1_6` | The same for the CCIP 1.6 bundle. |
+| `CHAINLINK_LOCAL_SVM_OFFLINE=1` | Forbids any download. A version that is not cached or overridden fails with an error. |
+
+Behind a proxy, run Node 22.21 or newer with `NODE_USE_ENV_PROXY=1` and `HTTPS_PROXY` set, so the download goes through it.
 
 ## CCIP versions
 
-`startSvmLocal({ ccipVersion })` picks the lane. `deliver()` and its result are the same.
+`startSvmLocal({ ccipVersion })` picks the lane. `deliver()` and its result are the same. Pick the version of the lane
+you will use: Ethereum Sepolia -> Solana devnet and Ethereum -> Solana mainnet run CCIP 2.0; Arbitrum, Base, Avalanche
+and BNB Chain -> Solana mainnet run CCIP 1.6 (read from each Router's OnRamp on 4 Dec 2026).
 
 | `ccipVersion` | Pinned release | Download |
 | --- | --- | --- |
@@ -107,8 +156,7 @@ CCIPLocalRouter(router).setSvmLane(address(new CCIPLocalSvmLane(router)));
 ```
 
 ```ts
-// Hardhat 3: add "@chainlink/local/src/ccip/CCIPLocalSvmLane.sol" and "@chainlink/local/src/ccip/CCIPLocalRouter.sol"
-// to solidity.npmFilesToBuild.
+// Both contracts must be in solidity.npmFilesToBuild, see "Install".
 const routerContract = await ethers.getContractAt("CCIPLocalRouter", router);
 await routerContract.setSvmLane(await ethers.deployContract("CCIPLocalSvmLane", [router]));
 ```
@@ -118,7 +166,7 @@ await routerContract.setSvmLane(await ethers.deployContract("CCIPLocalSvmLane", 
 A lane has one CCIP version, and both halves must agree. On Solana, `startSvmLocal({ ccipVersion })` picks the programs.
 On the EVM side, `router.setSvmLaneVersion(1)` makes `CCIPLocalRouter` apply the CCIP 1.6 send rules to Solana-bound
 messages (0 = `V2_0`, the default; `getSvmLaneVersion()` reads it back). On 1.6 the router rejects at send time what the
-live 1.6 lane rejects: more than 1,400,000 compute units or 1,280 bytes (payload plus 32 bytes per account and 2
+live 1.6 lanes reject: more than 400,000 compute units or 1,280 bytes (payload plus 32 bytes per account and 2
 fixed ones), a writable bitmap with bits beyond the accounts (`InvalidSVMExtraArgsWritableBitmap`), more than 64
 accounts, accounts with a zero receiver. The 2.0 limits are 3,000,000 compute units and 30,000 bytes. `routeToSvm` reads the
 router's version from the receipt's provider and throws if it differs from `svm.ccipVersion`.
@@ -131,43 +179,61 @@ const receiver = await exampleReceiver({ ccipVersion: "1.6" });
 const [result] = await routeToSvm(svm, receipt);
 ```
 
-## Run it
-
-```sh
-git submodule update --init --recursive && npm ci && npm run test:svm
-```
-
-It compiles the Solidity contracts, builds `dist/svm`, then runs the unit tests and the smoke tests, which include
-`test/smoke/svm/MessageToSolana.test.ts`. The smoke tests run once per lane version, and timing lines carry the version
-as a suffix. Expected output ends with every test passing, and prints lines such as:
-
-```
-[svm-timing] startSvmLocal@2.0 342ms
-[svm-timing] journey-2 send-to-result@2.0 62ms
-[svm-timing] startSvmLocal@1.6 173ms
-[svm-timing] journey-2 send-to-result@1.6 55ms
-[svm-timing] journey-3 token-only send-to-result@2.0 80ms
-[svm-result] BnM token-only@2.0: 168488 compute units
-[svm-result] 1000 CU: compute budget exceeded: used 1000 of 1000 compute units; raise computeUnits
-```
-
 ## Use it
 
 ```ts
 const { ethers } = await network.connect();
 const simulator = await ethers.deployContract("CCIPLocalSimulator");
-const [, router, , , link] = await simulator.configuration();
+const [, router] = await simulator.configuration();
 await (await ethers.getContractAt("CCIPLocalRouter", router)).setSvmLane(await ethers.deployContract("CCIPLocalSvmLane", [router]));
-const sender = await ethers.deployContract("SvmMessageSender", [router, link]);
+const sender = await ethers.deployContract("HelloSolana", [router]); // see below
 
 const svm = await startSvmLocal();
 await svm.deployProgram(receiverSoPath, receiverProgramId);
 
 const extraArgs = svmExtraArgs({ computeUnits: 200_000, accounts, writableBitmap: 0b11n });
-const receipt = await (await sender.send(16423721717087811551n, receiverProgramId.toBytes(), "0x68656c6c6f", extraArgs, ethers.ZeroAddress)).wait();
+const receipt = await (await sender.sendText(16423721717087811551n, receiverProgramId.toBytes(), "hello", extraArgs)).wait();
 const [result] = await routeToSvm(svm, receipt); // { state: "Success" | "Failure", error?, evmMessageId, ... }
 svm.stop();
 ```
+
+`HelloSolana` is your own contract. A minimal sender that pays the fee in native:
+
+```solidity
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IRouterClient} from "@chainlink/contracts-ccip/contracts/interfaces/IRouterClient.sol";
+import {Client} from "@chainlink/contracts-ccip/contracts/libraries/Client.sol";
+
+contract HelloSolana {
+    IRouterClient public immutable router;
+
+    constructor(address _router) {
+        router = IRouterClient(_router);
+    }
+
+    function sendText(uint64 destinationChainSelector, bytes32 receiverProgram, string calldata text, bytes calldata extraArgs)
+        external
+        payable
+        returns (bytes32)
+    {
+        Client.EVM2AnyMessage memory message = Client.EVM2AnyMessage({
+            receiver: abi.encodePacked(receiverProgram),
+            data: bytes(text),
+            tokenAmounts: new Client.EVMTokenAmount[](0),
+            feeToken: address(0),
+            extraArgs: extraArgs
+        });
+        uint256 fee = router.getFee(destinationChainSelector, message);
+        return router.ccipSend{value: fee}(destinationChainSelector, message);
+    }
+}
+```
+
+`svm.ccip` has the local Solana chain's `router` and `offRamp` program ids (`PublicKey`) and its `chainSelector`
+(`bigint`, the destination selector for sends from Solidity: `16423721717087811551n`). The example receiver is initialised
+with `svm.ccip.router`, the program allowed to call it.
 
 `exampleReceiver()` returns `{ programId, programPath, idl }` for `test_ccip_receiver`, the stand-in receiver program
 shipped in the pinned CCIP Solana bundle (downloaded on first use). Pass `programPath` and `programId` to
@@ -176,8 +242,8 @@ anything, and your own program replaces it in a real project.
 
 ## Tokens from Solidity
 
-A Solana-bound `ccipSend` may carry one ERC20 (`SvmMessageSender.sendToken` in `src/test/ccip/` is a minimal sender; the
-sender approves the router for the amount). The router pulls the token after the fee and emits `SvmMessageSent` with
+A Solana-bound `ccipSend` may carry one ERC20 (the sender approves the router for the amount, then calls `ccipSend` with one
+`Client.EVMTokenAmount`). The router pulls the token after the fee and emits `SvmMessageSent` with
 `token` and `tokenAmount` (both zero without a token); the wallet that receives it on Solana is
 `extraArgs.tokenReceiver`. The router does not know which tokens exist on Solana, so link the EVM token before routing:
 
@@ -186,7 +252,9 @@ const [, router, , , , ccipBnM] = await simulator.configuration();   // CCIP-BnM
 const token = await svm.createBurnMintToken();
 await svm.linkToken(token, { evmToken: ccipBnM });                    // routeToSvm throws for an unlinked token
 const extraArgs = svmExtraArgs({ computeUnits: 0, accounts: [], writableBitmap: 0n, tokenReceiver: wallet });
-const receipt = await (await sender.sendToken(selector, new Uint8Array(32), "0x", extraArgs, ethers.ZeroAddress, ccipBnM, amount)).wait();
+// `sender` is your contract: it approves the router for `amount` of the token and sends it with `extraArgs`, here to
+// the zero receiver (token only). Its CCIP-BnM balance comes from `BurnMintERC677Helper.drip(sender)`.
+const receipt = await (await sender.sendToken(selector, ccipBnM, amount, extraArgs)).wait();
 const [result] = await routeToSvm(svm, receipt);
 await svm.tokenBalance(token.mint, wallet);                           // amount converted to the mint's decimals
 ```
@@ -274,8 +342,9 @@ finality fails it. A receiver or token failure does not throw: the result is `Fa
 reason, so fix the receiver and call `routeFromSvm` again with the same message.
 
 - **Receivers must not decode the sender as an address.** The sender of a Solana message is a 32-byte public key:
-  `abi.decode(message.sender, (address))`, which `BasicMessageReceiver` does, reverts. Keep it as `bytes`
-  (`SvmMessageReceiver` in `src/test/ccip/` records it so).
+  `abi.decode(message.sender, (address))`, which `BasicMessageReceiver` does, reverts. Keep it as `bytes`:
+  `bytes public latestSender;` and `latestSender = message.sender;` in `_ccipReceive`. (The repository's
+  `SvmMessageReceiver` does this; it is in `src/test/ccip/` and is not part of the npm package.)
 - **Tokens.** An EVM -> Solana send puts the token in the lane's escrow. A Solana -> EVM message releases the token from
   that escrow, scaled from the Solana mint's decimals (`extraData`) to the EVM token's, so 1.5e9 of a 9-decimal mint
   release 1.5e18 of CCIP-BnM. A message that releases more than the lane holds fails with `InsufficientEscrow`; to give
@@ -289,11 +358,13 @@ reason, so fix the receiver and call `routeFromSvm` again with the same message.
 ### routeAll
 
 ```ts
+// pingPong is your contract: start() sends the first message to Solana, and its ccipReceive sends the next one.
 const receipt = await (await pingPong.start(0)).wait();
+const { signature: lastRouterSignature } = (await svm.connection.getSignaturesForAddress(svm.ccip.router, { limit: 1 }))[0];
 const { deliveries, complete } = await routeAll(svm, {
   lane,
   fromBlock: receipt.blockNumber,                 // required, see below
-  afterSignature: await newestRouterSignature(),  // optional
+  afterSignature: lastRouterSignature,            // optional: the newest Router signature before the exchange
   maxMessages: 20,                                // default
   onSolanaDelivery: async (result) => { /* reply from a wallet with svm.send */ },
 });
@@ -320,13 +391,14 @@ for the Solana ones. A `Failure` is a delivery too and is not retried.
   the 2.0 bundle ships no such program. So the hook sends the reply from a funded wallet with `svm.send`, which is what
   the program would have sent.
 
-`test/smoke/svm/RouteFromSvm.test.ts` plays a ping-pong this way: `SvmPingPong` (`src/test/ccip/`) sends `count + 1` to
-the example receiver program on every message from Solana until `maxCount`, and the hook replies from a wallet.
+The repository's `test/smoke/svm/RouteFromSvm.test.ts` plays a ping-pong this way: its `SvmPingPong` contract
+(`src/test/ccip/`, not part of the npm package) sends `count + 1` to the example receiver program on every message from
+Solana until `maxCount`, and the hook replies from a wallet.
 
 ## When a message fails
 
 A message that fails returns `state: "Failure"` and an `error` that says what happened, and nothing else changes on
-Solana: a failed transaction rolls back. `FailureTable.test.ts` runs every Solana row below on both versions.
+Solana: a failed transaction rolls back. The repository's `FailureTable.test.ts` runs every Solana row below on both versions.
 
 | What went wrong | Where it fails | Error you see | Fix |
 | --- | --- | --- | --- |
@@ -361,6 +433,8 @@ await retryToSvm(svm, routed.evmMessageId);                           // by the 
   message, and a second execution once both succeed.
 - `computeUnits` sets the retry transaction's limit (default: the first attempt's; at most Solana's 1,400,000). The
   message's own `computeUnits` stay as signed.
+- `svm.retry` returns a `RetryResult` and `retryToSvm` a `RetryToSvmResult` (the same plus `evmMessageId`); both are exported
+  types of `@chainlink/local/svm`. They are a `deliver()` result with `alreadyExecuted?: boolean`.
 - A message that already succeeded is not executed again: the result is `Success` with `alreadyExecuted: true`.
 - `routeAll` never retries a failure; retry it yourself once it is fixed.
 - Solana -> EVM: call `routeFromSvm` again with the same message (see "Routing both ways").
@@ -393,8 +467,9 @@ Real:
 - The EVM side of the send, through `CCIPLocalRouter` and its `CCIPLocalSvmLane`:
   - 2.0 lane (default): the Router 1.2 and OnRamp 2.0 checks for Solana (extra-args tag, 3,000,000 compute-unit cap,
     255 accounts, one token at most, 30,000-byte payload, 32-byte receiver) and nothing more.
-  - 1.6 lane (`setSvmLaneVersion(1)`): the Router 1.2, OnRamp 1.6.0 and FeeQuoter 2.0.0 checks of the live mainnet
-    Ethereum -> Solana lane, in its order and with its errors: 1,400,000 compute units, 1,280 bytes (payload plus 32
+  - 1.6 lane (`setSvmLaneVersion(1)`): the Router 1.2, OnRamp 1.6.0 and FeeQuoter 2.0.0 checks of the live 1.6
+    lanes to Solana (Arbitrum, Base, Avalanche, BNB Chain), in their order and with their errors: 400,000 compute
+    units, 1,280 bytes (payload plus 32
     bytes per account and 2 fixed ones), at most 64 accounts, the writable bitmap, no accounts for a zero receiver, a
     token receiver when tokens are sent, one token at most.
 - The OffRamp accepts one onRamp for the EVM source chain, as a live lane does: the router that emitted the first
@@ -420,3 +495,27 @@ Simulated:
   3,000,000. A message that needs more than 1.4M compute units cannot succeed on real Solana either.
 - Until the first routed message, that one onRamp is a placeholder registered at startup, so `deliver()` works
   without an EVM chain. `deliver()` without `onRampAddress` always uses the onRamp the lane currently accepts.
+
+## Developing in this repository
+
+This section is for contributors to `@chainlink/local`, not for users of the package. Clone with
+`git clone --recurse-submodules` (or run `git submodule update --init --recursive`): the Solidity build reads the git
+submodules in `lib/`, which a project installing from npm does not need.
+
+```sh
+git submodule update --init --recursive && npm ci && npm run test:svm
+```
+
+It compiles the Solidity contracts, builds `dist/svm`, then runs the unit tests and the smoke tests, which include
+`test/smoke/svm/MessageToSolana.test.ts`. The smoke tests run once per lane version, and timing lines carry the version
+as a suffix. Expected output ends with every test passing, and prints lines such as:
+
+```
+[svm-timing] startSvmLocal@2.0 342ms
+[svm-timing] journey-2 send-to-result@2.0 62ms
+[svm-timing] startSvmLocal@1.6 173ms
+[svm-timing] journey-2 send-to-result@1.6 55ms
+[svm-timing] journey-3 token-only send-to-result@2.0 80ms
+[svm-result] BnM token-only@2.0: 168488 compute units
+[svm-result] 1000 CU: compute budget exceeded: used 1000 of 1000 compute units; raise computeUnits
+```

@@ -27,7 +27,8 @@ import {ICCIPLocalRouterLaneVersion, ICCIPLocalSvmLane} from "./interfaces/ICCIP
 ///      `execute` releases them, in place of the Solana pool and the EVM token pool of production.
 /// @dev Applies the checks of a send on a CCIP 2.0 lane (Router 1.2 `ccipSend`, then OnRamp 2.0 `getFee`) or on a
 ///      CCIP 1.6 lane, with the same errors, so a message with several problems reports the same one it would on
-///      Ethereum Sepolia -> Solana devnet (2.0) or Ethereum -> Solana mainnet (1.6). The router runs the checks that
+///      Ethereum Sepolia -> Solana devnet or Ethereum -> Solana mainnet (2.0), or Arbitrum, Base, Avalanche or BNB Chain
+///      -> Solana mainnet (1.6). The router runs the checks that
 ///      need state (fee payment, token custody) or come after it. Exactly one token (any ERC20, no pool registry
 ///      locally) is accepted on both versions.
 contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
@@ -55,9 +56,10 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
     ///         payload plus verifier and executor overhead; local mode checks the payload alone, a lower bound.
     uint32 public constant SVM_MAX_DATA_BYTES = 30_000;
 
-    /// @dev Limits of the CCIP 1.6 Ethereum -> Solana mainnet lane (`FeeQuoter 2.0.0` `DestChainConfig`, read at
-    ///      Ethereum block 26449551). FeeQuoter 2.0.0 hard-codes one token per message.
-    uint32 internal constant SVM_MAX_COMPUTE_UNITS_V1_6 = 1_400_000;
+    /// @dev Limits of the live CCIP 1.6 lanes to Solana mainnet: Arbitrum, Base, Avalanche and BNB Chain all hold the same
+    ///      `FeeQuoter 2.0.0` `DestChainConfig` (read on 4 Dec 2026, Arbitrum One block 530208216). FeeQuoter 2.0.0
+    ///      hard-codes one token per message.
+    uint32 internal constant SVM_MAX_COMPUTE_UNITS_V1_6 = 400_000;
     uint32 internal constant SVM_MAX_DATA_BYTES_V1_6 = 1_280;
     uint256 internal constant SVM_MAX_TOKENS_PER_MSG_V1_6 = 1;
 
@@ -92,7 +94,7 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
     /// @dev Mirrors FeeQuoter 2.0.0 `_validateMessageAndResolveGasLimitForDestination` for an SVM destination
     ///      (FeeQuoter.sol:767-900), check for check and in the same order. The send order on a CCIP 1.6 lane is
     ///      (Router 1.2.0 and OnRamp 1.6.0 from contracts-ccip-v1.6.0, commit e9476e99; FeeQuoter 2.0.0 from
-    ///      lib/chainlink-ccip, as the mainnet OnRamp 1.6.0 uses it):
+    ///      lib/chainlink-ccip, as the live OnRamp 1.6.0 lanes use it):
     ///      1. Router.ccipSend (Router.sol:134): fee-token payment with native value, `InvalidMsgValue` (router).
     ///      2. OnRamp.getFee -> FeeQuoter.getValidatedFee (FeeQuoter.sol:692) -> this function
     ///         (_validateMessageAndResolveGasLimitForDestination, FeeQuoter.sol:761, SVM branch from 848).

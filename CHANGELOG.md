@@ -8,6 +8,13 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Solana (SVM) support, imported from `@chainlink/local/svm`: messages and tokens between Solidity and Solana programs in
+  both directions (`routeToSvm`, `routeFromSvm`, `routeAll`), on CCIP 2.0 and CCIP 1.6 lanes, with retry of failed
+  messages, through the real CCIP Solana programs in a local Surfpool validator. It runs on macOS (arm64, x64) and Linux
+  x64 (glibc) and downloads the programs from their upstream releases on first use. Based on the prototype by `magiodev-cll` (`magiodev-cll/chainlink-local`, branch `feat/svm-local`). See `scripts/svm/README.md`.
+
 ### Fixed
 
 - `forge build --sizes` passes without `--ignore-eip-3860`: the Foundry build enables the optimizer, and the repo and
