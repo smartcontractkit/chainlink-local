@@ -192,6 +192,16 @@ for (const ccipVersion of VERSIONS) {
       assert.equal(await lane.getExecutionState(sent.messageId), SUCCESS);
     });
 
+    it("works with a lane attached at a lowercase address, as forge's broadcast files write them", async () => {
+      const before = await evmReceiver.messageCount();
+      const lowercaseLane = lane.attach((await lane.getAddress()).toLowerCase());
+      const sent = await svm.send({ sender: wallet, receiver: await evmReceiver.getAddress(), data: Buffer.from("lowercase"), gasLimit: 500_000n });
+      const [result] = await routeFromSvm(svm, lowercaseLane, sent);
+      assert.equal(result.state, "Success", result.error);
+      assert.ok(result.gasUsed !== undefined && result.gasUsed > 0n);
+      assert.equal(await evmReceiver.messageCount(), before + 1n);
+    });
+
     it("names the gas limit when the receiver runs out of gas", async () => {
       const sent = await svm.send({ sender: wallet, receiver: await evmReceiver.getAddress(), data: Buffer.from("too little gas"), gasLimit: 30_000n });
       const [result] = await routeFromSvm(svm, lane, sent);
