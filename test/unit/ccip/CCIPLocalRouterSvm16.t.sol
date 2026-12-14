@@ -11,7 +11,7 @@ import {Client} from "@chainlink/contracts-ccip/contracts/libraries/Client.sol";
 import {Internal} from "@chainlink/contracts-ccip/contracts/libraries/Internal.sol";
 
 /// @notice With `SvmLaneVersion.V1_6`, Solana sends through `CCIPLocalRouter` must follow the CCIP 1.6 lane (Router 1.2 +
-///         OnRamp 1.6.0 + FeeQuoter 2.0.0, as on Arbitrum, Base, Avalanche and BNB Chain -> Solana): same checks, same
+///         OnRamp 1.6.0 + FeeQuoter 2.0.0, as on Arbitrum, Base and BNB Chain -> Solana): same checks, same
 ///         errors, same order, and the live 1.6 lane limits (400,000 compute units, 1,280 bytes).
 contract CCIPLocalRouterSvm16Test is Test {
     uint64 constant SOLANA = 16423721717087811551;

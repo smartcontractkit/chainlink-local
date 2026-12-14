@@ -1,0 +1,363 @@
+# Solidity API
+
+## ICCIPLocalSvmLane
+
+**Title:** ICCIPLocalSvmLane
+
+The Solana rules of `CCIPLocalRouter`, kept in a separate contract so that
+EVM-only users do not pay for them in the `CCIPLocalSimulator` initcode
+(EIP-3860 limit: 49,152 bytes): the send rules (`validate`), the escrow of
+tokens sent to Solana, and delivery of Solana -> EVM messages (`execute`).
+
+Solidity does not expose inherited errors or enums through the inheriting
+contract's name (`CCIPLocalRouter.MessageTooLarge` would not compile), so
+`CCIPLocalRouter` declares the same enum and errors itself and the lane gets
+them from here. Keep both in sync: `CCIPLocalSvmLaneTest` compares them.
+
+## Functions
+
+### execute
+
+Delivers a Solana -> EVM message: releases the token from the escrow to the
+receiver and calls it through the router, like the OffRamp. Anyone can call it;
+the offchain layer does.
+
+A receiver or token failure does not revert: the state becomes FAILURE,
+`SvmMessageExecuted` carries the revert data, and the whole attempt (token
+release included) is rolled back. A failed message can be executed again; a
+succeeded one cannot.
+
+```solidity
+function execute(SvmToEvmMessage calldata message, uint32 gasLimitOverride)
+    external
+    returns (bool success, bytes memory retData);
+```
+
+**Parameters**
+
+| Name               | Type              | Description                                                                                                                                                                                                                                                                                 |
+| ------------------ | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `message`          | `SvmToEvmMessage` | The message to deliver.                                                                                                                                                                                                                                                                     |
+| `gasLimitOverride` | `uint32`          | Gas limit for the receiver call, like the executor's override on the live OffRamps: 0 uses `message.gasLimit`; a non-zero value below it reverts (`InvalidGasLimitOverride` on a 2.0 lane, `InvalidManualExecutionGasLimit` on a 1.6 lane) before any state change. Allowed on any attempt. |
+
+**Returns**
+
+| Name      | Type    | Description                          |
+| --------- | ------- | ------------------------------------ |
+| `success` | `bool`  | Whether the message was delivered.   |
+| `retData` | `bytes` | The revert data of a failed attempt. |
+
+### getExecutionState
+
+The execution state of a message: UNTOUCHED, SUCCESS or FAILURE (IN_PROGRESS
+only during `execute`).
+
+```solidity
+function getExecutionState(bytes32 messageId) external view returns (Internal.MessageExecutionState);
+```
+
+### validate
+
+Runs the checks a Solana-bound send goes through before the fee is collected, in
+production order.
+
+`pure`, so the router calls it with STATICCALL. Reverts with the errors above;
+the router does not catch them, so the revert data, including empty data for an
+undecodable body, reaches the sender unchanged.
+
+```solidity
+function validate(SvmLaneVersion version, Client.EVM2AnyMessage calldata message)
+    external
+    pure
+    returns (Client.SVMExtraArgsV1 memory);
+```
+
+**Parameters**
+
+| Name      | Type                    | Description                           |
+| --------- | ----------------------- | ------------------------------------- |
+| `version` | `SvmLaneVersion`        | The lane version to validate against. |
+| `message` | `Client.EVM2AnyMessage` | The message passed to `ccipSend`.     |
+
+**Returns**
+
+| Name     | Type                    | Description                                 |
+| -------- | ----------------------- | ------------------------------------------- |
+| `<none>` | `Client.SVMExtraArgsV1` | The decoded and validated `SVMExtraArgsV1`. |
+
+## Events
+
+### SvmMessageExecuted
+
+Emitted by `execute` for every attempt that reaches execution, like the
+OffRamp's `ExecutionStateChanged`.
+
+```solidity
+event SvmMessageExecuted(
+    bytes32 indexed messageId,
+    uint64 indexed sourceChainSelector,
+    address indexed receiver,
+    bool success,
+    bytes retData
+);
+```
+
+**Parameters**
+
+| Name                  | Type      | Description                                                                           |
+| --------------------- | --------- | ------------------------------------------------------------------------------------- |
+| `messageId`           | `bytes32` |                                                                                       |
+| `sourceChainSelector` | `uint64`  |                                                                                       |
+| `receiver`            | `address` |                                                                                       |
+| `success`             | `bool`    | False when the token release or the receiver reverted; the message is then retryable. |
+| `retData`             | `bytes`   | The revert data on failure (at most `Internal.MAX_RET_BYTES`), empty on success.      |
+
+## Errors
+
+### InvalidExtraArgsTag
+
+```solidity
+error InvalidExtraArgsTag();
+```
+
+### CanOnlySendOneTokenPerMessage
+
+Mirrors `OnRamp.CanOnlySendOneTokenPerMessage`.
+
+```solidity
+error CanOnlySendOneTokenPerMessage();
+```
+
+### CannotSendZeroTokens
+
+Mirrors `OnRamp.CannotSendZeroTokens`.
+
+```solidity
+error CannotSendZeroTokens();
+```
+
+### InvalidExtraArgsData
+
+Mirrors `FeeQuoter.InvalidExtraArgsData` (2.0).
+
+```solidity
+error InvalidExtraArgsData();
+```
+
+### MessageComputeUnitLimitTooHigh
+
+Mirrors `FeeQuoter.MessageComputeUnitLimitTooHigh` (2.0).
+
+```solidity
+error MessageComputeUnitLimitTooHigh();
+```
+
+### MessageTooLarge
+
+Mirrors `FeeQuoter.MessageTooLarge` (2.0).
+
+```solidity
+error MessageTooLarge(uint256 maxSize, uint256 actualSize);
+```
+
+### InvalidDestChainAddress
+
+Mirrors `OnRamp.InvalidDestChainAddress` (2.0).
+
+```solidity
+error InvalidDestChainAddress(bytes destChainAddress);
+```
+
+### InvalidTokenReceiver
+
+Mirrors `FeeQuoter.InvalidTokenReceiver` (1.6).
+
+```solidity
+error InvalidTokenReceiver();
+```
+
+### TooManySVMExtraArgsAccounts
+
+Mirrors `FeeQuoter.TooManySVMExtraArgsAccounts` (1.6).
+
+```solidity
+error TooManySVMExtraArgsAccounts(uint256 numAccounts, uint256 maxAccounts);
+```
+
+### InvalidSVMExtraArgsWritableBitmap
+
+Mirrors `FeeQuoter.InvalidSVMExtraArgsWritableBitmap` (1.6).
+
+```solidity
+error InvalidSVMExtraArgsWritableBitmap(uint64 accountIsWritableBitmap, uint256 numAccounts);
+```
+
+### UnsupportedNumberOfTokens
+
+Mirrors `FeeQuoter.UnsupportedNumberOfTokens` (1.6).
+
+```solidity
+error UnsupportedNumberOfTokens(uint256 numberOfTokens, uint256 maxNumberOfTokensPerMsg);
+```
+
+### SkippedAlreadyExecutedMessage
+
+Mirrors `OffRamp.SkippedAlreadyExecutedMessage` (2.0) /
+`SkippedAlreadyExecutedMessage` (1.6).
+
+```solidity
+error SkippedAlreadyExecutedMessage(bytes32 messageId);
+```
+
+### InvalidSourceChainSelector
+
+The source chain of a message is not Solana.
+
+```solidity
+error InvalidSourceChainSelector(uint64 sourceChainSelector);
+```
+
+### CanOnlySelfCall
+
+Mirrors `OffRamp.CanOnlySelfCall`.
+
+```solidity
+error CanOnlySelfCall();
+```
+
+### NoStateProgressMade
+
+Mirrors OffRamp 2.0 `NoStateProgressMade`: a retry of a failed message failed
+again.
+
+```solidity
+error NoStateProgressMade(bytes32 messageId, bytes err);
+```
+
+### ExecutionError
+
+Mirrors OffRamp 1.6.0 `ExecutionError`: a manual execution of a failed message
+failed again.
+
+```solidity
+error ExecutionError(bytes32 messageId, bytes err);
+```
+
+### InvalidGasLimitOverride
+
+Mirrors OffRamp 2.0 `InvalidGasLimitOverride`: a non-zero override below the
+message's gas limit.
+
+```solidity
+error InvalidGasLimitOverride(uint32 messageGasLimit, uint32 gasLimitOverride);
+```
+
+### InvalidManualExecutionGasLimit
+
+Mirrors OffRamp 1.6.0 `InvalidManualExecutionGasLimit`: a non-zero override
+below the message's gas limit.
+
+```solidity
+error InvalidManualExecutionGasLimit(uint64 sourceChainSelector, bytes32 messageId, uint256 newLimit);
+```
+
+### ReceiverError
+
+Mirrors `OffRamp.ReceiverError`.
+
+```solidity
+error ReceiverError(bytes err);
+```
+
+### InsufficientEscrow
+
+The lane's escrow holds less of `token` than the message releases. Fund it by
+sending the token to the lane (what an EVM -> Solana send does) or transferring
+it there in a test.
+
+```solidity
+error InsufficientEscrow(address token, uint256 held, uint256 needed);
+```
+
+### InvalidRemoteChainDecimals
+
+Mirrors `TokenPool.InvalidRemoteChainDecimals`.
+
+```solidity
+error InvalidRemoteChainDecimals(bytes sourcePoolData);
+```
+
+### OverflowDetected
+
+Mirrors `TokenPool.OverflowDetected`.
+
+```solidity
+error OverflowDetected(uint8 remoteDecimals, uint8 localDecimals, uint256 remoteAmount);
+```
+
+### InvalidOptionalThreshold
+
+Mirrors `OffRamp.InvalidOptionalThreshold`.
+
+```solidity
+error InvalidOptionalThreshold(uint8 wanted, uint256 got);
+```
+
+## Structs
+
+### SvmToEvmMessage
+
+A Solana -> EVM message, already decoded from the Solana `CCIPMessage` by the
+offchain layer.
+
+```solidity
+struct SvmToEvmMessage {
+    bytes32 messageId;
+    uint64 sourceChainSelector;
+    uint64 sequenceNumber;
+    bytes sender;
+    address receiver;
+    bytes data;
+    uint256 gasLimit;
+    bytes4 finality;
+    bytes sourcePoolAddress;
+    address destToken;
+    uint256 amount;
+    bytes extraData;
+}
+```
+
+**Properties**
+
+| Name                  | Type      | Description                                                                                               |
+| --------------------- | --------- | --------------------------------------------------------------------------------------------------------- |
+| `messageId`           | `bytes32` | The Solana message id.                                                                                    |
+| `sourceChainSelector` | `uint64`  | Must be `SOLANA_CHAIN_SELECTOR`.                                                                          |
+| `sequenceNumber`      | `uint64`  | The Solana sequence number (informational, as `messageNumber` in the OffRamp event).                      |
+| `sender`              | `bytes`   | The 32-byte Solana sender, passed to the receiver unchanged.                                              |
+| `receiver`            | `address` | The EVM receiver of the message and of the token.                                                         |
+| `data`                | `bytes`   | The payload for `ccipReceive`.                                                                            |
+| `gasLimit`            | `uint256` | The `ccipReceive` gas limit; 0 with empty `data` makes the message token-only.                            |
+| `finality`            | `bytes4`  | The requested finality (`FinalityCodec`); only applied on a 2.0 lane.                                     |
+| `sourcePoolAddress`   | `bytes`   | The Solana pool, informational (the lane has no pool registry).                                           |
+| `destToken`           | `address` | The EVM token to release from the lane's escrow, `address(0)` when there is none.                         |
+| `amount`              | `uint256` | The amount in the source token's decimals.                                                                |
+| `extraData`           | `bytes`   | `abi.encode(uint8 sourceDecimals)`, as written by a Solana BurnMint pool; empty means the local decimals. |
+
+## Enums
+
+### SvmLaneVersion
+
+The CCIP version of the lane that Solana-bound sends are validated against.
+
+V2_0: Router 1.2 + OnRamp 2.0.0 + FeeQuoter 2.0.0. V1_6: Router 1.2 + OnRamp
+1.6.0 + FeeQuoter 2.0.0, the lane mainnet Ethereum -> Solana runs today (OnRamp
+0x913814782144864e523C3FdB78E3ca25D2c2aeCa uses FeeQuoter
+0x93669Cf8EabE869687544De34B453063fb23Bb69, read on 19 Nov 2026).
+
+```solidity
+enum SvmLaneVersion {
+    V2_0,
+    V1_6
+}
+```

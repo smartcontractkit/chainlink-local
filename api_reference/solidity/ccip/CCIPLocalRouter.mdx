@@ -44,10 +44,35 @@ Source chain selector stamped on local messages (Ethereum Sepolia), as in
 uint64 internal constant SOURCE_CHAIN_SELECTOR = 16015286601757825753
 ```
 
+### SOLANA_CHAIN_SELECTOR
+
+CCIP chain selector of Solana (solana-devnet), the only non-EVM destination
+simulated locally.
+
+```solidity
+uint64 public constant SOLANA_CHAIN_SELECTOR = 16423721717087811551
+```
+
 ### s_mockFeeTokenAmount
 
 ```solidity
 uint256 internal s_mockFeeTokenAmount
+```
+
+### s_svmLaneVersion
+
+Lane version applied to Solana-bound sends, see `setSvmLaneVersion`.
+
+```solidity
+SvmLaneVersion internal s_svmLaneVersion
+```
+
+### s_svmLane
+
+`CCIPLocalSvmLane` that validates Solana-bound sends, see `setSvmLane`.
+
+```solidity
+address internal s_svmLane
 ```
 
 ### s_nonce
@@ -86,7 +111,9 @@ function _routeMessage(
 
 Sends the tx locally to the receiver instead of on the destination chain.
 
-Ignores destinationChainSelector
+Ignores destinationChainSelector, except for Solana: those sends follow the CCIP
+2.0 Router and OnRamp checks in production order, are charged, and are emitted
+as `SvmMessageSent` without calling any receiver.
 
 Returns a mock message ID, which is not calculated from the message contents in
 the same way as the real message ID.
@@ -96,6 +123,61 @@ function ccipSend(uint64 destinationChainSelector, Client.EVM2AnyMessage calldat
     external
     payable
     returns (bytes32);
+```
+
+### \_ccipSendSvm
+
+Solana branch of `ccipSend`. Checks run in the order of a send on the configured
+lane version (see `CCIPLocalSvmLane` for the sources), with the same errors, so
+a message with several problems reports the same one it would on the live lane:
+
+1. Router.ccipSend: fee-token payment with native value, `InvalidMsgValue` (both
+   versions).
+2. OnRamp.getFee / FeeQuoter validation, in `CCIPLocalSvmLane.validate`.
+3. Router.ccipSend: native fee payment, `InsufficientFeeTokenAmount`.
+4. OnRamp.forwardFromRouter: 2.0 requires a 32-byte receiver; both versions then
+   reject a zero token amount (`_lockOrBurnSingleToken`, `CannotSendZeroTokens`)
+   and escrow the token in the lane.
+
+A token is any ERC20 with a non-zero amount, at most one per message. There is
+no pool registry locally, so a token that is not linked to a Solana mint passes
+here; the offchain layer rejects it. Production would revert in `getFee` with
+`UnsupportedToken`. The sender must approve this router for the token; it moves
+to the lane, which releases it when a Solana -> EVM message is executed.
+
+The lane call is a plain external call to a `pure` function, so it is a
+STATICCALL and its revert data, including empty data, bubbles up unchanged.
+
+```solidity
+function _ccipSendSvm(Client.EVM2AnyMessage calldata message) internal returns (bytes32 messageId);
+```
+
+### \_collectSvmFee
+
+Router fee payment, shared by both lane versions. Quotes the fee, then, like the
+Router, native payment keeps the whole msg.value.
+
+```solidity
+function _collectSvmFee(Client.EVM2AnyMessage calldata message) internal returns (uint256 feeTokenAmount);
+```
+
+**Returns**
+
+| Name             | Type      | Description                                   |
+| ---------------- | --------- | --------------------------------------------- |
+| `feeTokenAmount` | `uint256` | The fee charged, in `message.feeToken` units. |
+
+### \_emitSvmMessageSent
+
+Derives the message id exactly as for EVM destinations and emits
+`SvmMessageSent`.
+
+```solidity
+function _emitSvmMessageSent(
+    Client.EVM2AnyMessage calldata message,
+    Client.SVMExtraArgsV1 memory svmExtraArgs,
+    uint256 feeTokenAmount
+) internal returns (bytes32 messageId);
 ```
 
 ### \_isTokenOnlyTransfer
@@ -206,6 +288,44 @@ tokens
 function setFee(uint256 feeAmount) external;
 ```
 
+### setSvmLaneVersion
+
+Selects the CCIP version whose send rules Solana-bound sends follow. Default
+`V2_0`.
+
+```solidity
+function setSvmLaneVersion(SvmLaneVersion version) external;
+```
+
+### getSvmLaneVersion
+
+The CCIP version whose send rules Solana-bound sends follow.
+
+```solidity
+function getSvmLaneVersion() external view returns (SvmLaneVersion);
+```
+
+### setSvmLane
+
+Registers the contract that validates Solana-bound sends. Required before
+sending to Solana.
+
+`router.setSvmLane(address(new CCIPLocalSvmLane(address(router))))`. Reverts
+with `InvalidSvmLane` for an address without code, which would otherwise surface
+as an opaque revert on the first send.
+
+```solidity
+function setSvmLane(address lane) external;
+```
+
+### getSvmLane
+
+The registered Solana lane, `address(0)` when none is set.
+
+```solidity
+function getSvmLane() external view returns (address);
+```
+
 ### getOnRamp
 
 Always returns address(1234567890)
@@ -235,6 +355,43 @@ function isOffRamp(
 ```
 
 ## Events
+
+### SvmMessageSent
+
+Emitted for every accepted send to Solana. Nothing is delivered onchain; an
+offchain layer reads this event and delivers the message to a Solana validator.
+
+```solidity
+event SvmMessageSent(
+    bytes32 indexed messageId,
+    uint64 indexed destinationChainSelector,
+    address indexed sender,
+    bytes32 receiver,
+    bytes data,
+    Client.SVMExtraArgsV1 extraArgs,
+    address feeToken,
+    uint256 feeTokenAmount,
+    uint256 nonce,
+    address token,
+    uint256 tokenAmount
+);
+```
+
+**Parameters**
+
+| Name                       | Type                    | Description                                                                                                                                                                                   |
+| -------------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `messageId`                | `bytes32`               | Unique id of the message, generated the same way as for EVM destinations.                                                                                                                     |
+| `destinationChainSelector` | `uint64`                | Always `SOLANA_CHAIN_SELECTOR`.                                                                                                                                                               |
+| `sender`                   | `address`               | The EVM contract that called `ccipSend`.                                                                                                                                                      |
+| `receiver`                 | `bytes32`               | The 32-byte Solana program ID (or zero when the message carries no instruction).                                                                                                              |
+| `data`                     | `bytes`                 | The message payload.                                                                                                                                                                          |
+| `extraArgs`                | `Client.SVMExtraArgsV1` | The decoded and validated `SVMExtraArgsV1`.                                                                                                                                                   |
+| `feeToken`                 | `address`               | The fee token, `address(0)` for native.                                                                                                                                                       |
+| `feeTokenAmount`           | `uint256`               | The fee charged, in `feeToken` units. For native payment it is the whole `msg.value`, as the Router keeps any overpayment.                                                                    |
+| `nonce`                    | `uint256`               | The value of the router nonce that produced `messageId`.                                                                                                                                      |
+| `token`                    | `address`               | The token sent with the message, `address(0)` when the message carries none. At most one.                                                                                                     |
+| `tokenAmount`              | `uint256`               | The amount of `token` pulled from `sender` into the lane's escrow, 0 when there is no token. The offchain layer releases it on Solana to `extraArgs.tokenReceiver` through the BurnMint pool. |
 
 ### MessageExecuted
 
@@ -308,4 +465,125 @@ Mirrors `OffRamp.InvalidOptionalThreshold`.
 
 ```solidity
 error InvalidOptionalThreshold(uint8 wanted, uint256 got);
+```
+
+### InvalidExtraArgsData
+
+Mirrors `FeeQuoter.InvalidExtraArgsData` (2.0).
+
+```solidity
+error InvalidExtraArgsData();
+```
+
+### MessageComputeUnitLimitTooHigh
+
+Mirrors `FeeQuoter.MessageComputeUnitLimitTooHigh` (2.0).
+
+```solidity
+error MessageComputeUnitLimitTooHigh();
+```
+
+### MessageTooLarge
+
+Mirrors `FeeQuoter.MessageTooLarge` (2.0).
+
+```solidity
+error MessageTooLarge(uint256 maxSize, uint256 actualSize);
+```
+
+### InvalidDestChainAddress
+
+Mirrors `OnRamp.InvalidDestChainAddress` (2.0).
+
+```solidity
+error InvalidDestChainAddress(bytes destChainAddress);
+```
+
+### InvalidTokenReceiver
+
+Mirrors `FeeQuoter.InvalidTokenReceiver` (1.6).
+
+```solidity
+error InvalidTokenReceiver();
+```
+
+### TooManySVMExtraArgsAccounts
+
+Mirrors `FeeQuoter.TooManySVMExtraArgsAccounts` (1.6).
+
+```solidity
+error TooManySVMExtraArgsAccounts(uint256 numAccounts, uint256 maxAccounts);
+```
+
+### InvalidSVMExtraArgsWritableBitmap
+
+Mirrors `FeeQuoter.InvalidSVMExtraArgsWritableBitmap` (1.6).
+
+```solidity
+error InvalidSVMExtraArgsWritableBitmap(uint64 accountIsWritableBitmap, uint256 numAccounts);
+```
+
+### UnsupportedNumberOfTokens
+
+Mirrors `FeeQuoter.UnsupportedNumberOfTokens` (1.6).
+
+```solidity
+error UnsupportedNumberOfTokens(uint256 numberOfTokens, uint256 maxNumberOfTokensPerMsg);
+```
+
+### SvmLaneNotSet
+
+A Solana-bound `ccipSend` was made before a Solana lane was registered.
+
+Enable Solana with
+`router.setSvmLane(address(new CCIPLocalSvmLane(address(router))))`. The lane
+holds the Solana send rules and the token escrow, and is not built into the
+simulator so that EVM-only users do not pay for it. Sends to EVM destinations
+never need it.
+
+```solidity
+error SvmLaneNotSet();
+```
+
+### InvalidSvmLane
+
+`setSvmLane` was called with an address that has no code.
+
+```solidity
+error InvalidSvmLane(address lane);
+```
+
+### Invalid32ByteAddress
+
+Raised by the lane and bubbled through the router; declared here so the router
+ABI decodes them. Same signatures as `Internal.Invalid32ByteAddress` (V1_6
+receiver) and `ExtraArgsCodec.InvalidDataLength` (V2_0, more than 255 accounts).
+
+```solidity
+error Invalid32ByteAddress(bytes encodedAddress);
+```
+
+### InvalidDataLength
+
+```solidity
+error InvalidDataLength(ExtraArgsCodec.EncodingErrorLocation location, uint256 offset);
+```
+
+## Enums
+
+### SvmLaneVersion
+
+The CCIP version of the lane that Solana-bound sends are validated against.
+
+V2_0: Router 1.2 + OnRamp 2.0.0 + FeeQuoter 2.0.0, the lanes Ethereum Sepolia ->
+Solana devnet and Ethereum -> Solana mainnet run. V1_6: Router 1.2 + OnRamp
+1.6.0 + FeeQuoter 2.0.0, the lanes Arbitrum, Base and BNB Chain -> Solana
+mainnet run (e.g. Arbitrum One OnRamp 0x76a443768A5e3B8d1AED0105FC250877841Deb40
+uses FeeQuoter 0x0CD18bCDC13DB7465b2Ff5728Ca045aDeC1D182f, read on 4 Dec 2026).
+
+```solidity
+enum SvmLaneVersion {
+    V2_0,
+    V1_6
+}
 ```

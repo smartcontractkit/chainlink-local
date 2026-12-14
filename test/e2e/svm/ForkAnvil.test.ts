@@ -56,10 +56,14 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-/** Starts `anvil --fork-url <url>` on a free port and waits until it answers. Its output is never shown: it names the URL. */
+/**
+ * Starts `anvil --fork-url <url>` on a free port and waits until it answers. Its output is never shown: it names the URL.
+ * `--hardfork osaka` (Ethereum Sepolia's): anvil's default, `latest`, can be a hardfork the chains do not run yet, with
+ * other gas costs; on anvil 1.10 new storage costs far more under it, and the receivers run out of gas.
+ */
 async function startAnvil(forkUrl: string): Promise<{ process: ChildProcess; url: string }> {
   const port = await freePort();
-  const child = spawn("anvil", ["--fork-url", forkUrl, "--port", String(port), "--silent"], { stdio: "ignore" });
+  const child = spawn("anvil", ["--fork-url", forkUrl, "--hardfork", "osaka", "--port", String(port), "--silent"], { stdio: "ignore" });
   const exited = new Promise<never>((_, reject) => {
     child.once("error", (error: NodeJS.ErrnoException) =>
       reject(error.code === "ENOENT" ? new Error("anvil is not on the PATH: install Foundry (https://getfoundry.sh) to run this fork test.") : error),

@@ -80,7 +80,7 @@ contract CCIPLocalRouter is IRouter, IRouterClient {
 
     /// @notice The CCIP version of the lane that Solana-bound sends are validated against.
     /// @dev V2_0: Router 1.2 + OnRamp 2.0.0 + FeeQuoter 2.0.0, the lanes Ethereum Sepolia -> Solana devnet and Ethereum
-    ///      -> Solana mainnet run. V1_6: Router 1.2 + OnRamp 1.6.0 + FeeQuoter 2.0.0, the lanes Arbitrum, Base, Avalanche
+    ///      -> Solana mainnet run. V1_6: Router 1.2 + OnRamp 1.6.0 + FeeQuoter 2.0.0, the lanes Arbitrum, Base
     ///      and BNB Chain -> Solana mainnet run (e.g. Arbitrum One OnRamp 0x76a443768A5e3B8d1AED0105FC250877841Deb40
     ///      uses FeeQuoter 0x0CD18bCDC13DB7465b2Ff5728Ca045aDeC1D182f, read on 4 Dec 2026).
     enum SvmLaneVersion {

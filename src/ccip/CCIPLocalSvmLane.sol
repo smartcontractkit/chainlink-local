@@ -28,7 +28,7 @@ import {ICCIPLocalRouterLaneVersion, ICCIPLocalSvmLane} from "./interfaces/ICCIP
 ///      `execute` releases them, in place of the Solana pool and the EVM token pool of production.
 /// @dev Applies the checks of a send on a CCIP 2.0 lane (Router 1.2 `ccipSend`, then OnRamp 2.0 `getFee`) or on a
 ///      CCIP 1.6 lane, with the same errors, so a message with several problems reports the same one it would on
-///      Ethereum Sepolia -> Solana devnet or Ethereum -> Solana mainnet (2.0), or Arbitrum, Base, Avalanche or BNB Chain
+///      Ethereum Sepolia -> Solana devnet or Ethereum -> Solana mainnet (2.0), or Arbitrum, Base or BNB Chain
 ///      -> Solana mainnet (1.6). The router runs the checks that
 ///      need state (fee payment, token custody) or come after it. Exactly one token (any ERC20, no pool registry
 ///      locally) is accepted on both versions.
@@ -57,7 +57,7 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
     ///         payload plus verifier and executor overhead; local mode checks the payload alone, a lower bound.
     uint32 public constant SVM_MAX_DATA_BYTES = 30_000;
 
-    /// @dev Limits of the live CCIP 1.6 lanes to Solana mainnet: Arbitrum, Base, Avalanche and BNB Chain all hold the same
+    /// @dev Limits of the live CCIP 1.6 lanes to Solana mainnet: Arbitrum, Base and BNB Chain all hold the same
     ///      `FeeQuoter 2.0.0` `DestChainConfig` (read on 4 Dec 2026, Arbitrum One block 530208216). FeeQuoter 2.0.0
     ///      hard-codes one token per message.
     uint32 internal constant SVM_MAX_COMPUTE_UNITS_V1_6 = 400_000;
