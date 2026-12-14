@@ -67,7 +67,7 @@ export type { ExampleReceiver } from "./exampleReceiver.ts";
 export type { EvmReceiptLike, RouteAllDelivery, RouteAllOptions, RouteAllResult, RetryToSvmResult, RouteFromSvmOptions, RouteFromSvmResult, RouteResult } from "./route.ts";
 export type { SvmCluster, SvmFork, SvmForkOptions } from "./fork.ts";
 export type { EvmToSvmMessage16 } from "./local16.ts";
-export type { EvmForkConnection, RouteForkFromSvmOptions, RouteForkFromSvmResult, SvmForkLane, SvmSend } from "./forkEvm.ts";
+export type { EvmForkConnection, RouteForkFromSvmMessage, RouteForkFromSvmOptions, RouteForkFromSvmResult, SvmForkLane, SvmSend, SvmSend16, SvmSend20, SvmSentMessage16 } from "./forkEvm.ts";
 export type { DeliverEncodedOptions, DeliverOptions, DeliverResult, RetryOptions, RetryResult, StartOptions, SvmLocal } from "./local.ts";
 export type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 export type { CcipVersion } from "./artifacts.ts";

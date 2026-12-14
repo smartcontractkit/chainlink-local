@@ -49,7 +49,7 @@
     "build:svm": "tsc -p tsconfig.svm.json",
     "test:svm": "npx hardhat build --no-tests --quiet && npm run build:svm && node --test --test-concurrency=1 test/unit/svm/*.test.ts test/smoke/svm/*.test.ts",
     "test:svm-fork": "node --env-file-if-exists=.env --test --test-concurrency=1 test/e2e/svm/SvmFork.test.ts",
-    "test:svm-fork-evm": "npx hardhat build --no-tests --quiet && node --test --test-concurrency=1 --test-timeout=600000 test/e2e/svm/ForkEvm.test.ts test/e2e/svm/ForkRoute.test.ts",
+    "test:svm-fork-evm": "npx hardhat build --no-tests --quiet && node --test --test-concurrency=1 --test-timeout=600000 test/e2e/svm/ForkEvm.test.ts test/e2e/svm/ForkRoute.test.ts test/e2e/svm/ForkEvm16.test.ts",
     "prepack": "npm run build:svm && cp remappings.txt .remappings.txt.dev-backup && cp remappings-npm.txt remappings.txt",
     "postpack": "mv .remappings.txt.dev-backup remappings.txt"
   },

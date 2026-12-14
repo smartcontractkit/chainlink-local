@@ -29,6 +29,11 @@ export default defineConfig({
     sepoliaFork: fork(11155111, "ETHEREUM_SEPOLIA_RPC_URL"),
     ethereumMainnetFork: fork(1, "ETHEREUM_MAINNET_RPC_URL"),
     arbitrumSepoliaFork: fork(421614, "ARBITRUM_SEPOLIA_RPC_URL"),
+    baseSepoliaFork: fork(84532, "BASE_SEPOLIA_RPC_URL"),
+    bnbTestnetFork: fork(97, "BNB_TESTNET_RPC_URL"),
+    arbitrumMainnetFork: fork(42161, "ARBITRUM_MAINNET_RPC_URL"),
+    baseMainnetFork: fork(8453, "BASE_MAINNET_RPC_URL"),
+    bnbMainnetFork: fork(56, "BNB_MAINNET_RPC_URL"),
     fujiFork: fork(43113, "AVALANCHE_FUJI_RPC_URL"),
   },
   paths: {
