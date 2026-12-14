@@ -17,7 +17,7 @@ import { CCIP_PROGRAMS } from "./programs.ts";
 import { resolveAccounts } from "./resolver.ts";
 import type { SvmRuntime } from "./runtime.ts";
 import { NATIVE_MINT, SendSupport, eventDiscriminator, u224, type CheckedSend, type SvmSentMessage } from "./send.ts";
-import { TOKEN_PROGRAM, associatedTokenAddress, type TokenSupport } from "./tokens.ts";
+import { TOKEN_PROGRAM, associatedTokenAddress, type TokenOps } from "./tokens.ts";
 import { sendPacked, type CcipPrograms } from "./trust.ts";
 
 const { BN } = anchor;
@@ -181,17 +181,30 @@ async function setupSend20(runtime: SvmRuntime, programs: CcipPrograms): Promise
 export class Sender20 extends SendSupport {
   private readonly programs: CcipPrograms;
   private readonly routerIdl: { instructions: { name: string; discriminator: number[] }[] };
+  /** The EVM chain the messages go to: the local lane's selector, or on a fork the cluster's EVM chain. */
+  private readonly destChainSelector: bigint;
 
   /** Runs the send setup, then returns the sender. */
-  static async create(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenSupport): Promise<Sender20> {
+  static async create(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenOps): Promise<Sender20> {
     await setupSend20(runtime, programs);
-    const sender = new Sender20(runtime, programs, bundleDir, tokens);
+    const sender = new Sender20(runtime, programs, bundleDir, tokens, EVM_CHAIN_SELECTOR);
     await sender.markSetupDone();
     return sender;
   }
 
-  private constructor(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenSupport) {
+  /**
+   * A sender for a fork: the lane to `destChainSelector` is the live one, so nothing is set up (`setupSend20` would
+   * overwrite the live FeeQuoter and Router configuration). The live default executor stays in the extra args.
+   */
+  static async createFork(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenOps, destChainSelector: bigint): Promise<Sender20> {
+    const sender = new Sender20(runtime, programs, bundleDir, tokens, destChainSelector);
+    await sender.markSetupDone();
+    return sender;
+  }
+
+  private constructor(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenOps, destChainSelector: bigint) {
     super(runtime, tokens, new PublicKey(CCIP_PROGRAMS.ccip_router));
+    this.destChainSelector = destChainSelector;
     this.programs = programs;
     this.routerIdl = readIdl(bundleDir, "ccip_router") as never;
   }
@@ -224,7 +237,7 @@ export class Sender20 extends SendSupport {
     const encode = (resolutionMetadata: Uint8Array): Buffer =>
       this.programs.router.coder.instruction.encode("ccipSendV2", {
         params: {
-          destChainSelector: new BN(EVM_CHAIN_SELECTOR.toString()),
+          destChainSelector: new BN(this.destChainSelector.toString()),
           message,
           resolutionMetadata: Buffer.from(resolutionMetadata),
         },

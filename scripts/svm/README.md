@@ -512,7 +512,18 @@ svm.stop();
   your own for repeated runs. It fails after 10 s on an unreachable endpoint, and throws unless the live OffRamp reports
   CCIP 2.x. Its errors name only the endpoint's origin, because a provider URL often holds an API key.
 - It returns an `SvmLocal`: `deliver`, `retry`, `deliverEncoded`, `deployProgram`, `connection` and `stop` work as in
-  local mode, and `svm.ccip.chainSelector` is the cluster's selector. `send` and the token methods throw on a fork.
+  local mode, and `svm.ccip.chainSelector` is the cluster's selector. `send` and the token helpers work too, with the
+  limits below.
+- `svm.send` goes through the live Router to the cluster's EVM chain (Sepolia on devnet, Ethereum on mainnet-beta). No
+  send setup runs, so the live FeeQuoter and Router configuration is untouched, the live default executor applies, and
+  the fee is the live one, in native SOL (fund the sender; paying in LINK is not supported). Tokens are the cluster's
+  live mints only, classic SPL Token or Token-2022 (devnet CCIP-BnM is Token-2022). `send({ token })` needs the mint in
+  the live token admin registry with a pool chain config for the EVM chain, and throws a clear error otherwise; the live
+  pool burns it. `tokenBalance` reads any mint, and `mintTokens` / `createTokenAccount` write the wallet's token
+  account with the `surfnet_setTokenAccount` cheatcode, the one cheatcode of a live mint (the cluster has no faucet,
+  and only the pool can mint): the amount is added to the balance, and the supply is raised only if it is below it.
+  `createBurnMintToken`, `linkToken`, `linkedMint` and `deliver({ token })` throw on a fork: a live pool has no index
+  from an EVM token to its mint, so deliver incoming tokens with `routeForkToSvm` or `deliverEncoded`.
 - `routeForkToSvm(svm, receipt, { provider })` delivers every message the transaction sent to Solana, in log order. It
   reads the live OnRamp's own `CCIPMessageSent` (the emitter must be `Router.getOnRamp`, and
   `keccak256(encodedMessage)` the message id) and runs it with `svm.deliverEncoded` and the compute units it encodes.
@@ -525,6 +536,17 @@ svm.stop();
   resolves the live CCIP 2.x OffRamp that serves the Solana cluster through `Router.getOffRamps()`, impersonates it and
   calls `Router.routeMessage` with the OffRamp's own `gasForCallExactCheck`. It returns `{ state, error?, gasUsed?,
   evmTransactionHash }`; a receiver that reverts is a `Failure` whose `error` is the decoded reason.
+- Sending from Solana, with CCIP-BnM on a devnet fork (a Sepolia fork delivers it with `routeForkToSvm`, as above):
+
+  ```ts
+  const bnm = new PublicKey("3PjyGzj1jGVgHSKS4VR1Hr1memm63PmN8L9rtPDKwzZ6");   // Token-2022, 9 decimals
+  const wallet = Keypair.generate();
+  await svm.connection.requestAirdrop(wallet.publicKey, 10 * LAMPORTS_PER_SOL);   // the fee is native SOL
+  await svm.mintTokens(bnm, wallet.publicKey, 10n ** 9n);                          // the cheatcode: no faucet
+  const sent = await svm.send({ sender: wallet, receiver: evmReceiver, token: { mint: bnm, amount: 10n ** 9n } });
+  // sent.token.destToken is the Sepolia BnM; the live pool burned the tokens: svm.tokenBalance(bnm, wallet.publicKey)
+  ```
+
 - `routeToSvm`, `routeFromSvm` and `routeAll` are for local mode. They read `CCIPLocalRouter` and `CCIPLocalSvmLane`,
   which a fork does not have.
 
@@ -536,9 +558,8 @@ the verifier's owner in the forked state and calls its own `set_signer_config` t
 EVM source chain. On the EVM side, `executeOnEvmFork` impersonates the live OffRamp, as `CCIPLocalSimulatorFork` does
 for EVM lanes, so the verifiers and the commit are not checked. Only the forks' local state changes.
 
-Not on a fork yet: tokens, sending from Solana, and the CCIP 1.6 lanes (Arbitrum, Base, Avalanche and BNB Chain to
-Solana). The first calls on a fork fetch the live accounts they touch, so expect seconds rather than the milliseconds
-of local mode.
+Not on a fork yet: the CCIP 1.6 lanes (Arbitrum, Base, Avalanche and BNB Chain to Solana). The first calls on a fork
+fetch the live accounts they touch, so expect seconds rather than the milliseconds of local mode.
 
 ## Timing
 

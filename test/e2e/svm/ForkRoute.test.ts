@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import anchor from "@anchor-lang/core";
-import { PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import { Keypair, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import { ZeroAddress, hexlify, toUtf8Bytes } from "ethers";
 import { network } from "hardhat";
 import {
@@ -18,8 +18,14 @@ import {
   type SvmCluster,
   type SvmLocal,
 } from "../../../scripts/svm/index.ts";
+import { associatedTokenAddress } from "../../../scripts/svm/tokens.ts";
 
 const { AnchorProvider, Program, Wallet } = anchor;
+
+/** CCIP-BnM on Ethereum Sepolia (18 decimals) and its Solana devnet mint (Token-2022, 9 decimals). Mainnet has no BnM. */
+const SEPOLIA_BNM = "0xFd57b4ddBf88a4e07fF4e34C487b99af2Fe82a05";
+const DEVNET_BNM = new PublicKey("3PjyGzj1jGVgHSKS4VR1Hr1memm63PmN8L9rtPDKwzZ6");
+const TOKEN_2022 = new PublicKey("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
 const PAIRS = [
   { networkName: "sepoliaFork", rpcVariable: "ETHEREUM_SEPOLIA_RPC_URL", chainId: 11155111, cluster: "devnet" },
@@ -93,6 +99,26 @@ for (const pair of PAIRS) {
       const again = await retryToSvm(svm, result.evmMessageId);
       assert.equal(again.alreadyExecuted, true);
       assert.equal(await readCounter(), 1n);
+    });
+
+    it("delivers a real ccipSend of CCIP-BnM to a Token-2022 account, scaled to 9 decimals", async (t) => {
+      if (pair.cluster !== "devnet") return t.skip("CCIP-BnM exists on Sepolia and devnet only");
+      const bnm = await ethers.getContractAt("BurnMintERC677Helper", SEPOLIA_BNM);
+      await bnm.drip(await sender.getAddress()); // the faucet drips 1 BnM (1e18)
+      const amount = 10n ** 18n;
+      const owner = Keypair.generate().publicKey;
+
+      // A token-only message: no receiver program, the tokens go to `owner`'s associated token account.
+      const extraArgs = svmExtraArgs({ computeUnits: 0, accounts: [], writableBitmap: 0n, tokenReceiver: owner });
+      const receipt = await (
+        await sender.sendToken(lane.solanaChainSelector, "0x" + "00".repeat(32), "0x", extraArgs, ZeroAddress, SEPOLIA_BNM, amount)
+      ).wait();
+
+      const [result] = await routeForkToSvm(svm, receipt, { provider: ethers.provider });
+      assert.equal(result.state, "Success", `${result.error}\n${result.logs.join("\n")}`);
+      const account = await svm.connection.getAccountInfo(associatedTokenAddress(DEVNET_BNM, owner, TOKEN_2022));
+      assert.equal(account?.owner.toBase58(), TOKEN_2022.toBase58());
+      assert.equal(await svm.tokenBalance(DEVNET_BNM, owner), amount / 10n ** 9n);
     });
   });
 }

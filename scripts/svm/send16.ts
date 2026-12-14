@@ -151,7 +151,7 @@ async function setupSend16(runtime: SvmRuntime, programs: CcipPrograms16): Promi
   return linkMint;
 }
 
-export class Sender16 extends SendSupport {
+export class Sender16 extends SendSupport<TokenSupport> {
   private readonly programs: CcipPrograms16;
   /** The LINK stand-in the Router and FeeQuoter validate; every send passes its billing config. */
   private readonly linkMint: PublicKey;

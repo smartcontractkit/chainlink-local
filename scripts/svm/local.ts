@@ -35,7 +35,7 @@ import { resolveAccounts } from "./resolver.ts";
 import { SvmRuntime } from "./runtime.ts";
 import { Sender20 } from "./send20.ts";
 import type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
-import { TokenSupport, encodeDecimals, type BurnMintToken, type DeliverToken, type LinkTokenOptions } from "./tokens.ts";
+import { TokenSupport, encodeDecimals, type BurnMintToken, type DeliverToken, type LinkTokenOptions, type TokenOps } from "./tokens.ts";
 import { COMMITTEE_SIZE, COMMITTEE_THRESHOLD, initializeTrustLayer, loadPrograms } from "./trust.ts";
 import { signVerifierResults, sortedCommittee } from "./signatures.ts";
 
@@ -130,9 +130,10 @@ export interface SvmLocal {
   /**
    * Makes a token on the local chain: an SPL mint (`decimals`, default 9) whose mint authority is the real BurnMint
    * pool, registered in the real Router. The pool program is deployed on the first call. Classic SPL Token only.
+   * Throws on a fork: use a live mint (e.g. CCIP-BnM on devnet).
    */
   createBurnMintToken(options?: { decimals?: number }): Promise<BurnMintToken>;
-  /** Connects the token to an EVM token, so `deliver({ token })` can mint it. Throws if either side is already linked. */
+  /** Connects the token to an EVM token, so `deliver({ token })` can mint it. Throws if either side is already linked, and on a fork. */
   linkToken(token: { mint: PublicKey }, options: LinkTokenOptions): Promise<void>;
   /** The Solana mint linked to `evmToken` (case-insensitive), if any. */
   linkedMint(evmToken: string): PublicKey | undefined;
@@ -142,7 +143,10 @@ export interface SvmLocal {
   tokenBalance(mint: PublicKey, owner: PublicKey): Promise<bigint>;
   /**
    * Adds `amount` (mint decimals) to the associated token account of `owner`, creating it if needed, and to the mint's
-   * supply, so the tokens can be sent. Returns the account.
+   * supply, so the tokens can be sent. Returns the account. Works for classic SPL Token and Token-2022 mints.
+   * On a fork it is the one cheatcode (`surfnet_setTokenAccount`) a live mint needs: the cluster has no faucet, and
+   * only the pool can mint. The balance is added to the live one, and the supply is raised only if it is below the new
+   * balance.
    */
   mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey>;
   /** Runs a message through the real OffRamp. Whatever Solana does is returned; only harness misuse throws. */
@@ -167,7 +171,8 @@ export interface SvmLocal {
   /**
    * Sends a message to an EVM address through the real Router (`ccip_send` on 1.6, `ccip_send_v2` on 2.0), paid in
    * native SOL, and returns it as the Router emitted it. Throws on misuse (an unlinked mint) and when the
-   * transaction fails.
+   * transaction fails. On a fork it goes to the cluster's EVM chain through the live configuration, with the live
+   * default executor, and `token` must be a live mint the live lane supports (see `startSvmFork`).
    */
   send(options: SvmSendOptions): Promise<SvmSentMessage>;
   /**
@@ -238,16 +243,16 @@ export class Local implements SvmLocal {
   private readonly runtime: SvmRuntime;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   private readonly offRamp: any;
-  private readonly tokens: TokenSupport | undefined;
-  private readonly sender: Sender20 | undefined;
+  private readonly tokens: TokenOps;
+  private readonly sender: Sender20;
   private readonly offRampIdl: { instructions: { name: string; discriminator: number[] }[] };
 
   constructor(
     runtime: SvmRuntime,
     bundleDir: string,
     programs: ReturnType<typeof loadPrograms>,
-    tokens: TokenSupport | undefined,
-    sender: Sender20 | undefined,
+    tokens: TokenOps,
+    sender: Sender20,
     lane: LaneConfig = LOCAL_LANE,
   ) {
     this.lane = lane;
@@ -272,47 +277,36 @@ export class Local implements SvmLocal {
     await this.runtime.setProgramAuthority(id, this.payer.publicKey);
   }
 
-  /** Tokens and sending set up local-only state (pools, FeeQuoter prices, the Router's EVM destination) that a fork leaves to the live programs. */
-  private localTokens(): TokenSupport {
-    if (!this.tokens) throw new Error("tokens are not supported on a fork: the live programs own the token and lane configuration");
-    return this.tokens;
-  }
-
-  private localSender(): Sender20 {
-    if (!this.sender) throw new Error("send is not supported on a fork: the live programs own the lane configuration");
-    return this.sender;
-  }
-
   createBurnMintToken(options?: { decimals?: number }): Promise<BurnMintToken> {
-    return this.localTokens().createBurnMintToken(options);
+    return this.tokens.createBurnMintToken(options);
   }
 
   linkToken(token: { mint: PublicKey }, options: LinkTokenOptions): Promise<void> {
-    return this.localTokens().linkToken(token, options);
+    return this.tokens.linkToken(token, options);
   }
 
   linkedMint(evmToken: string): PublicKey | undefined {
-    return this.localTokens().linkedMint(evmToken);
+    return this.tokens.linkedMint(evmToken);
   }
 
   createTokenAccount(mint: PublicKey, owner: PublicKey): Promise<PublicKey> {
-    return this.localTokens().createTokenAccount(mint, owner);
+    return this.tokens.createTokenAccount(mint, owner);
   }
 
   tokenBalance(mint: PublicKey, owner: PublicKey): Promise<bigint> {
-    return this.localTokens().tokenBalance(mint, owner);
+    return this.tokens.tokenBalance(mint, owner);
   }
 
   mintTokens(mint: PublicKey, owner: PublicKey, amount: bigint): Promise<PublicKey> {
-    return this.localTokens().mintTokens(mint, owner, amount);
+    return this.tokens.mintTokens(mint, owner, amount);
   }
 
   send(options: SvmSendOptions): Promise<SvmSentMessage> {
-    return this.localSender().send(options);
+    return this.sender.send(options);
   }
 
   sentMessages(options?: SentMessagesOptions): Promise<SvmSentMessage[]> {
-    return this.localSender().sentMessages(options);
+    return this.sender.sentMessages(options);
   }
 
   sendAndConfirm(transaction: Transaction, signers: Keypair[] = []): Promise<string> {
@@ -325,7 +319,7 @@ export class Local implements SvmLocal {
 
   async deliver(options: DeliverOptions): Promise<DeliverResult> {
     const { computeUnits, receiverAccounts, receiverWritableBitmap, data } = checkDeliverOptions(options);
-    const token = options.token ? this.localTokens().resolve(options.token) : undefined;
+    const token = options.token ? this.tokens.resolve(options.token) : undefined;
     const sourceChainSelector = options.sourceChainSelector ?? this.lane.defaultSourceChainSelector;
     const onRampAddress = await this.laneOnRamp(sourceChainSelector, options.onRampAddress);
 
