@@ -571,7 +571,7 @@ svm.stop();
   undershoots and records a Failure. It returns `{ messageId, state, gasLimit, error?, evmTransactionHash, receipt }`
   per message. A receiver or token failure is a `Failure` with the decoded reason (a receiver out of gas says so);
   call again to retry, with `gasLimitOverride` at least the message's limit. A message already executed, or a retry
-  that fails again, throws.
+  that fails again, throws. On anvil, pass `evmForkConnection(provider)` as `connection` (see "Foundry").
 - On a CCIP 1.6 lane `routeForkFromSvm` takes `SvmSentMessage`s with `ccipVersion: "1.6"` and runs the live 1.6
   OffRamp's `commit` and then `execute`. The one cheatcode: the OffRamp's `owner()` is impersonated once to install
   local OCR3 signers (commit: 4 keys, 2 sign) and your first signer as transmitter, and the impersonation stops; the
@@ -611,6 +611,96 @@ OffRamp's own `setOCR3Configs` to install local commit signers, and commits a on
 Only the forks' local state changes.
 
 The first calls on a fork fetch the live accounts they touch, so expect seconds rather than the milliseconds of local mode.
+
+## Foundry
+
+No EVM tool runs Solana programs, so the Solana side always runs in Node; Foundry owns the Solidity: contracts,
+`forge script`, `forge test`. Nothing in the TypeScript API needs Hardhat: it takes ethers receipts, contracts and
+providers, so a `JsonRpcProvider` connected to anvil works.
+
+Requirements: Foundry (`foundryup`; tested with 1.8.3), Node.js 22.18 or newer (to run `.mts` scripts directly), and the
+package with its Solana peers, without Hardhat:
+
+```sh
+npm i -D @chainlink/local @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0"
+```
+
+In `foundry.toml`, set `libs = ["node_modules"]` and `evm_version = "cancun"`, plus `ffi = true` only for the
+`forge test --ffi` variant below. List the "Foundry (npm)" remappings of the root `README.md` in `remappings.txt`.
+
+**Local mode, with anvil.** Start `anvil`. A `forge script` deploys `CCIPLocalSimulator`, registers `CCIPLocalSvmLane`
+(see "Enable Solana sends on the router"), deploys your contracts and sends to Solana:
+`forge script script/SendToSolana.s.sol --rpc-url http://127.0.0.1:8545 --broadcast --unlocked --sender 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`
+(anvil's first account, unlocked).
+Then a Node script delivers that send and answers from Solana:
+
+```ts
+// solana/route.mts, run with `node solana/route.mts`
+const provider = new JsonRpcProvider("http://127.0.0.1:8545", undefined, { cacheTimeout: -1 });
+const run = JSON.parse(fs.readFileSync("broadcast/SendToSolana.s.sol/31337/run-latest.json", "utf8"));
+const deployed = (name: string) => run.transactions.find((tx: { contractName?: string }) => tx.contractName === name).contractAddress;
+const sendHash = run.transactions.find((tx: { function?: string }) => tx.function?.startsWith("sendText")).hash;
+
+const svm = await startSvmLocal();
+// deploy and initialise your Solana program, as in "Use it"
+const [toSolana] = await routeToSvm(svm, (await provider.getTransactionReceipt(sendHash))!);
+
+const laneAbi = JSON.parse(fs.readFileSync("out/CCIPLocalSvmLane.sol/CCIPLocalSvmLane.json", "utf8")).abi;
+const lane = new Contract(deployed("CCIPLocalSvmLane"), laneAbi, await provider.getSigner(0));
+const sent = await svm.send({ sender: svm.payer, receiver: deployed("HelloFromSolana"), data: Buffer.from("hi"), gasLimit: 500_000n });
+const [toEvm] = await routeFromSvm(svm, lane, sent);
+svm.stop();
+```
+
+`cacheTimeout: -1` turns off ethers' 250 ms request cache: anvil mines a transaction just after it returns the hash,
+and with the cache `tx.wait()` can read a stale "no receipt" and then wait for a block that never comes.
+
+**`forge test --ffi`.** The test records the router's `SvmMessageSent` log and hands it to a Node script:
+
+```solidity
+vm.recordLogs();
+hello.sendText(SOLANA_SELECTOR, receiverProgram, "hello", extraArgs);
+Vm.Log[] memory logs = vm.getRecordedLogs();
+for (uint256 i; i < logs.length; ++i) {
+    if (logs[i].topics[0] != CCIPLocalRouter.SvmMessageSent.selector) continue;
+    string[] memory command = new string[](3);
+    command[0] = "node";
+    command[1] = "solana/deliver.mts";
+    command[2] = vm.toString(abi.encode(logs[i].emitter, logs[i].topics, logs[i].data));
+    (bool success, uint64 counter, string memory error) = abi.decode(vm.ffi(command), (bool, uint64, string));
+    assertTrue(success, error);
+}
+```
+
+`deliver.mts` decodes its argument, starts `startSvmLocal()`, sets up the receiver, calls
+`routeToSvm(svm, { logs: [{ address: emitter, topics, data }] })` and writes only `abi.encode(success, counter, error)`
+as hex to stdout: forge decodes a hex stdout into bytes, so anything else printed there breaks the test.
+
+**Fork mode.** Fork the EVM chain with `anvil --fork-url <RPC URL>`, send through the live Router of
+`SVM_FORK_LANES[chainId]` (with `forge script --broadcast` or ethers), then:
+
+```ts
+const provider = new JsonRpcProvider("http://127.0.0.1:8545", undefined, { cacheTimeout: -1 });
+const svm = await startSvmFork({ cluster: "devnet" });
+// deploy and initialise your program on the Solana fork, as in "Fork mode"
+const [toSolana] = await routeForkToSvm(svm, (await provider.getTransactionReceipt(sendHash))!, { provider });
+
+const sent = await svm.send({ sender: svm.payer, receiver: helloFromSolana, data: Buffer.from("hi"), gasLimit: 300_000n });
+const [toEvm] = await routeForkFromSvm(evmForkConnection(provider), sent);
+svm.stop();
+```
+
+`evmForkConnection(provider)` gives `routeForkFromSvm` what it otherwise takes from a Hardhat connection: anvil's
+unlocked accounts as signers, and its `hardhat_impersonateAccount`, `hardhat_setBalance` and `evm_mine` methods. It
+throws unless the provider has `cacheTimeout: -1`. Both CCIP 2.0 and 1.6 lanes work.
+
+Limits:
+
+- Solana -> EVM needs anvil: Node cannot reach the EVM inside `forge test`, so the ffi variant is EVM -> Solana only.
+- Each `vm.ffi` call starts a new Solana chain (about 1 s), so Solana state does not carry over between calls.
+- `ffi = true` lets tests run any command on your machine; anvil with a Node script does not need it.
+- The receiver program's accounts (PDAs) are computed in Node; pass them to Solidity as constants or with
+  `vm.envBytes32`.
 
 ## Timing
 
@@ -697,7 +787,7 @@ The fork-mode tests are separate, because they need network access and EVM RPC U
 
 ```sh
 npm run test:svm-fork        # Solana devnet and mainnet-beta forks
-npm run test:svm-fork-evm    # with Hardhat forks; needs ETHEREUM_SEPOLIA_RPC_URL and ETHEREUM_MAINNET_RPC_URL
+npm run test:svm-fork-evm    # with Hardhat and anvil forks; needs ETHEREUM_SEPOLIA_RPC_URL and ETHEREUM_MAINNET_RPC_URL
 ```
 
 Both read the variables from the environment or from a `.env` file in the repository root (the environment wins), so

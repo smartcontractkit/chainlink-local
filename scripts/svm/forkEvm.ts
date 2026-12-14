@@ -5,6 +5,7 @@
 
 import {
   Interface,
+  JsonRpcSigner,
   Wallet,
   ZeroHash,
   AbiCoder,
@@ -18,6 +19,7 @@ import {
   zeroPadBytes,
   zeroPadValue,
   type ContractTransactionReceipt,
+  type JsonRpcProvider,
   type Provider,
   type Signer,
 } from "ethers";
@@ -854,4 +856,27 @@ async function routeForkFromSvm16(
     });
   }
   return results;
+}
+
+/**
+ * An `EvmForkConnection` over a plain ethers `JsonRpcProvider`, for an EVM fork that is not a Hardhat network, such as
+ * `anvil --fork-url`: `routeForkFromSvm(evmForkConnection(provider), sent)`. The node must accept `hardhat_impersonateAccount`,
+ * `hardhat_setBalance`, `hardhat_stopImpersonatingAccount` and `evm_mine` (anvil does) and unlock its own accounts; the
+ * first one sends the transactions. `getSigner` skips ethers' `eth_accounts` check, which an impersonated account fails.
+ *
+ * Create the provider with `{ cacheTimeout: -1 }`, or this throws: anvil mines a transaction just after it returns the
+ * hash, and with ethers' default 250 ms cache `tx.wait()` can read a stale "no receipt" and then wait for a block that never comes.
+ */
+export function evmForkConnection(provider: JsonRpcProvider): EvmForkConnection {
+  if (provider._getOption("cacheTimeout") !== -1) {
+    throw new Error("evmForkConnection: create the provider with { cacheTimeout: -1 }, e.g. new JsonRpcProvider(url, undefined, { cacheTimeout: -1 }); with ethers' default cache, tx.wait() can hang on anvil");
+  }
+  return {
+    provider: { request: ({ method, params }) => provider.send(method, params ?? []) },
+    ethers: {
+      provider,
+      getSigner: async (address) => new JsonRpcSigner(provider, address),
+      getSigners: () => provider.listAccounts(),
+    },
+  };
 }

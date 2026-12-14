@@ -53,6 +53,7 @@ export const routeForkToSvm = forkEvm.routeForkToSvm;
 export const readSvmSends = forkEvm.readSvmSends;
 export const routeForkFromSvm = forkEvm.routeForkFromSvm;
 export const SVM_FORK_LANES = forkEvm.SVM_FORK_LANES;
+export const evmForkConnection = forkEvm.evmForkConnection;
 export const svmExtraArgs = extraArgs.svmExtraArgs;
 export const routeToSvm = route.routeToSvm;
 export const routeFromSvm = route.routeFromSvm;
