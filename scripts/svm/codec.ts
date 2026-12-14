@@ -140,13 +140,16 @@ export function encodeDestBlob(blob: {
   ]);
 }
 
+const addressBytes = (address: PublicKey | Uint8Array): Uint8Array => (address instanceof PublicKey ? address.toBuffer() : address);
+
 /** `TokenTransferV1` for one token. Addresses are raw bytes (an EVM address is 20), `amount` is in source-token units. */
 export function encodeTokenTransfer(transfer: {
   amount: bigint;
   sourcePool: Uint8Array;
   sourceToken: Uint8Array;
-  destToken: PublicKey;
-  tokenReceiver: PublicKey;
+  /** A Solana `PublicKey`, or raw bytes (an EVM address is 20) for Solana -> EVM. */
+  destToken: PublicKey | Uint8Array;
+  tokenReceiver: PublicKey | Uint8Array;
   /** For a BurnMint source pool: `abi.encode(uint8 sourceDecimals)`. */
   extraData: Uint8Array;
 }): Buffer {
@@ -156,8 +159,8 @@ export function encodeTokenTransfer(transfer: {
     Buffer.from(transfer.amount.toString(16).padStart(64, "0"), "hex"), // uint256, big-endian
     lenU8(transfer.sourcePool),
     lenU8(transfer.sourceToken),
-    lenU8(transfer.destToken.toBuffer()),
-    lenU8(transfer.tokenReceiver.toBuffer()),
+    lenU8(addressBytes(transfer.destToken)),
+    lenU8(addressBytes(transfer.tokenReceiver)),
     lenU16(transfer.extraData),
   ]);
 }

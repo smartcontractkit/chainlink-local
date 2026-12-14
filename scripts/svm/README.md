@@ -495,15 +495,9 @@ const tx = await hello.sendText(lane.solanaChainSelector, receiverProgramId.toBy
 });
 const [result] = await routeForkToSvm(svm, await tx.wait(), { provider: ethers.provider });
 
-// Solana -> EVM: a message to a Solidity receiver, delivered through the live Router
-const back = await executeOnEvmFork(connection, {
-  messageId,                                    // bytes32
-  sourceChainSelector: lane.solanaChainSelector,
-  sender: svm.payer.publicKey.toBytes(),        // 32 bytes
-  data: ethers.toUtf8Bytes("hello from solana"),
-  receiver: await evmReceiver.getAddress(),
-  gasLimit: 200_000n,
-});
+// Solana -> EVM: a message from Solana (`svm.send`, or hand-built), run on the live OffRamp
+const [back] = await routeForkFromSvm(connection, message);   // { state, error?, gasLimit, evmTransactionHash, ... }
+if (back.state === "Failure") await routeForkFromSvm(connection, message, { gasLimitOverride: 1_000_000n });  // retry
 svm.stop();
 ```
 
@@ -532,11 +526,19 @@ svm.stop();
   messages without delivering them. Both need only an ethers `Provider` connected to the EVM fork.
 - `svm.deliverEncoded(encodedMessage, { computeUnits? })` executes a CCIP 2.0 message that is already encoded
   (`MessageV1`, as the OnRamp emits it). It also works in local mode, on 2.0 only.
-- `executeOnEvmFork(connection, message)` takes a Hardhat 3 `network.connect()` result with `hardhat-ethers`. It
-  resolves the live CCIP 2.x OffRamp that serves the Solana cluster through `Router.getOffRamps()`, impersonates it and
-  calls `Router.routeMessage` with the OffRamp's own `gasForCallExactCheck`. It returns `{ state, error?, gasUsed?,
-  evmTransactionHash }`; a receiver that reverts is a `Failure` whose `error` is the decoded reason.
-- Sending from Solana, with CCIP-BnM on a devnet fork (a Sepolia fork delivers it with `routeForkToSvm`, as above):
+- `routeForkFromSvm(connection, messages, { gasLimitOverride? })` takes a Hardhat 3 `network.connect()` result with
+  `hardhat-ethers` and one or more messages with an `encodedMessage` (CCIP 2.0, as `svm.send` returns). It runs the live
+  CCIP 2.x OffRamp (found through `Router.getOffRamps()`) with `execute`, so the OffRamp's own checks apply: source
+  chain, onRamp, OffRamp and destination in the message, RMN curse, execution state, gas limit override, the token pool
+  and the Router call. The one cheatcode: the CCV (verifier) is a `VersionedVerifierResolver`, so its owner is
+  impersonated once to point a `FORK` verifier-results version at a no-op verifier, and the impersonation stops.
+  Source selector, onRamp, OffRamp, destination and override are checked in TypeScript first, for readable errors,
+  before any message runs. Each runs with an explicit transaction gas of its limit plus 2,000,000: an estimate
+  undershoots and records a Failure. It returns `{ messageId, state, gasLimit, error?, evmTransactionHash, receipt }`
+  per message. A receiver or token failure is a `Failure` with the decoded reason (a receiver out of gas says so);
+  call again to retry, with `gasLimitOverride` at least the message's limit. A message already executed, or a retry
+  that fails again, throws.
+- Sending from Solana, with CCIP-BnM on a devnet fork and on to a Sepolia fork with `routeForkFromSvm`:
 
   ```ts
   const bnm = new PublicKey("3PjyGzj1jGVgHSKS4VR1Hr1memm63PmN8L9rtPDKwzZ6");   // Token-2022, 9 decimals
@@ -545,18 +547,20 @@ svm.stop();
   await svm.mintTokens(bnm, wallet.publicKey, 10n ** 9n);                          // the cheatcode: no faucet
   const sent = await svm.send({ sender: wallet, receiver: evmReceiver, token: { mint: bnm, amount: 10n ** 9n } });
   // sent.token.destToken is the Sepolia BnM; the live pool burned the tokens: svm.tokenBalance(bnm, wallet.publicKey)
+  const [result] = await routeForkFromSvm(connection, sent);                       // the live Sepolia pool mints 1e18
   ```
 
 - `routeToSvm`, `routeFromSvm` and `routeAll` are for local mode. They read `CCIPLocalRouter` and `CCIPLocalSvmLane`,
   which a fork does not have.
 
-Real: on the EVM side, the live Router, OnRamp and fee. On Solana, the live CCIP 2.0 programs with their live
+Real: on the EVM side, the live Router, OnRamp and fee, and for Solana -> EVM the live OffRamp and token pool. On Solana, the live CCIP 2.0 programs with their live
 configuration: the OffRamp's source-chain config and the onRamp it accepts, and the RMN Remote curse state.
 
 Simulated: on Solana, the CommitteeVerifier's signers. Nobody has the live committee's keys, so `startSvmFork` rewrites
 the verifier's owner in the forked state and calls its own `set_signer_config` to install the local committee for the
-EVM source chain. On the EVM side, `executeOnEvmFork` impersonates the live OffRamp, as `CCIPLocalSimulatorFork` does
-for EVM lanes, so the verifiers and the commit are not checked. Only the forks' local state changes.
+EVM source chain. On the EVM side, `routeForkFromSvm` replaces the live verifier's implementation with a no-op (the
+owner is impersonated), as `CCIPLocalSimulatorFork` does for EVM lanes, so the committee's signatures are not checked.
+Only the forks' local state changes.
 
 Not on a fork yet: the CCIP 1.6 lanes (Arbitrum, Base, Avalanche and BNB Chain to Solana). The first calls on a fork
 fetch the live accounts they touch, so expect seconds rather than the milliseconds of local mode.
