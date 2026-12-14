@@ -162,6 +162,9 @@ jobs:
       BASE_SEPOLIA_RPC_URL: ${{ secrets.BASE_SEPOLIA_RPC_URL }}
       ETHEREUM_MAINNET_RPC_URL: ${{ secrets.ETHEREUM_MAINNET_RPC_URL }}
       ARBITRUM_MAINNET_RPC_URL: ${{ secrets.ARBITRUM_MAINNET_RPC_URL }}
+      # Optional: without them the Solana fork tests use the public endpoints, which rate limit.
+      SOLANA_DEVNET_RPC_URL: ${{ secrets.SOLANA_DEVNET_RPC_URL }}
+      SOLANA_MAINNET_RPC_URL: ${{ secrets.SOLANA_MAINNET_RPC_URL }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -187,3 +190,19 @@ jobs:
 
       - name: Hardhat JS fork tests
         run: npm run hardhat-test-js
+
+      # The Solana fork suites are independent of the EVM ones above, so they run even when those fail.
+      - name: Cache CCIP Solana program bundles
+        if: ${{ !cancelled() }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/chainlink-local/svm
+          key: svm-artifacts-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/svm/artifacts.ts') }}
+
+      - name: Solana fork tests (devnet, mainnet-beta)
+        if: ${{ !cancelled() }}
+        run: npm run test:svm-fork
+
+      - name: Solana fork tests with EVM forks (Sepolia -> devnet, Ethereum -> mainnet-beta)
+        if: ${{ !cancelled() }}
+        run: npm run test:svm-fork-evm
