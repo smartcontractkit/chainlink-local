@@ -330,10 +330,11 @@ await router.setSvmLane(lane);
 const sent = await svm.send({ sender: wallet, receiver: evmReceiver, data: Buffer.from("hi"), gasLimit: 500_000n });
 const [result] = await routeFromSvm(svm, lane, sent);      // also: an array of messages, or a Solana transaction signature
 // result: { messageId, state: "Success" | "Failure", gasLimit, gasUsed?, error?, evmTransactionHash, receipt }
+await routeFromSvm(svm, lane, sent, { gasLimitOverride: 1_000_000n });   // receiver gas limit, see below
 ```
 
-`routeFromSvm(svm, lane, messages)` checks every message before it executes any: the destination must be the local EVM
-chain, and the router's lane version (`lane.ROUTER()`, then `getSvmLaneVersion()`) must be the version `svm` runs, or it
+`routeFromSvm(svm, lane, messages, options?)` checks every message before it executes any: the destination must be the
+local EVM chain, and the router's lane version (`lane.ROUTER()`, then `getSvmLaneVersion()`) must be the version `svm` runs, or it
 throws. Then it calls `lane.execute` for each, which does what the OffRamp does: a success cannot run twice (routing it
 again reverts with `SkippedAlreadyExecutedMessage`), a failure can be retried (a retry that fails again reverts with
 `NoStateProgressMade` on 2.0 and `ExecutionError` on 1.6), the token is released and the receiver called in one
@@ -341,6 +342,12 @@ attempt that is rolled back as a whole when either fails, and a CCIP 2.0 receive
 finality fails it. A receiver or token failure does not throw: the result is `Failure` and `error` is the decoded
 reason, so fix the receiver and call `routeFromSvm` again with the same message.
 
+- **`gasLimitOverride`.** `{ gasLimitOverride?: bigint }` sets the receiver's gas limit for every message of the call,
+  as the executor's override does on the live OffRamps (2.0 `execute`, 1.6 `manuallyExecute`): use it to route again a
+  message whose receiver ran out of gas, or on the first attempt. `0n` (default) keeps the message's `gasLimit`. A value
+  below a message's `gasLimit`, above `2**32 - 1` or negative throws before any message runs (the lane itself reverts
+  with `InvalidGasLimitOverride` on 2.0 and `InvalidManualExecutionGasLimit` on 1.6). `result.gasLimit` is the limit
+  used. A token-only message ignores it, as on the OffRamp: no receiver is called.
 - **Receivers must not decode the sender as an address.** The sender of a Solana message is a 32-byte public key:
   `abi.decode(message.sender, (address))`, which `BasicMessageReceiver` does, reverts. Keep it as `bytes`:
   `bytes public latestSender;` and `latestSender = message.sender;` in `_ccipReceive`. (The repository's
@@ -353,7 +360,8 @@ reason, so fix the receiver and call `routeFromSvm` again with the same message.
   reason. `routeFromSvm` therefore runs the receiver's call again (without tokens) to read it, and reports for example
   `receiver reverted: SvmMessageReceiver: told to revert`; other lane errors come as `InsufficientEscrow(token, held, needed)`.
   A receiver that reverts with no data, which is what running out of gas looks like, is reported as such with the
-  message's `gasLimit`. On a success, `gasUsed` is the gas the receiver used, from the router's `MsgExecuted` event.
+  message's `gasLimit` and says to route it again with `{ gasLimitOverride }`. On a success, `gasUsed` is the gas the
+  receiver used, from the router's `MsgExecuted` event.
 
 ### routeAll
 
@@ -411,7 +419,7 @@ Solana: a failed transaction rolls back. The repository's `FailureTable.test.ts`
 | Receiver's token account missing (1.6) | OffRamp | `AccountNotInitialized` | `svm.createTokenAccount(mint, wallet)`; on 2.0 the OffRamp creates it |
 | More than 14 receiver accounts (1.6) | OffRamp, before the receiver runs | `<OffRamp> ran out of heap` | Send fewer accounts; see "Receiver account limits (1.6)" |
 | EVM receiver reverts (Solana to EVM) | `routeFromSvm` | `receiver reverted: <reason>` | Fix the receiver, route the same message again |
-| EVM receiver runs out of gas (Solana to EVM) | `routeFromSvm` | `receiver ran out of gas or reverted without data (gas limit N)` | Send again with a higher `gasLimit` |
+| EVM receiver runs out of gas (Solana to EVM) | `routeFromSvm` | `receiver ran out of gas or reverted without data (gas limit N)` | Route again with `{ gasLimitOverride }` above N |
 
 ### Retry
 
@@ -437,7 +445,8 @@ await retryToSvm(svm, routed.evmMessageId);                           // by the 
   types of `@chainlink/local/svm`. They are a `deliver()` result with `alreadyExecuted?: boolean`.
 - A message that already succeeded is not executed again: the result is `Success` with `alreadyExecuted: true`.
 - `routeAll` never retries a failure; retry it yourself once it is fixed.
-- Solana -> EVM: call `routeFromSvm` again with the same message (see "Routing both ways").
+- Solana -> EVM: call `routeFromSvm` again with the same message (see "Routing both ways"), with `{ gasLimitOverride }`
+  when the receiver ran out of gas.
 
 ## Fork mode
 

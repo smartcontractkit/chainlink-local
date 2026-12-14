@@ -15,6 +15,7 @@ import {IERC20} from "@openzeppelin/contracts@5.3.0/token/ERC20/IERC20.sol";
 import {IERC20Metadata} from "@openzeppelin/contracts@5.3.0/token/ERC20/extensions/IERC20Metadata.sol";
 import {SafeERC20} from "@openzeppelin/contracts@5.3.0/token/ERC20/utils/SafeERC20.sol";
 import {ERC165Checker} from "@openzeppelin/contracts@5.3.0/utils/introspection/ERC165Checker.sol";
+import {SafeCast} from "@openzeppelin/contracts@5.3.0/utils/math/SafeCast.sol";
 
 import {ICCIPLocalRouterLaneVersion, ICCIPLocalSvmLane} from "./interfaces/ICCIPLocalSvmLane.sol";
 
@@ -180,10 +181,19 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
     ///      FAILURE message that fails again reverts, as both OffRamps do: `NoStateProgressMade` on 2.0 (:248-252),
     ///      `ExecutionError` on 1.6.0 (manual execution, OffRamp.sol:509-515). Difference: no commit/verifier or RMN
     ///      checks (nothing to verify locally).
-    function execute(SvmToEvmMessage calldata message) external returns (bool success, bytes memory retData) {
+    /// @dev Gas limit override, mirroring OffRamp 2.0 `execute` (OffRamp.sol:220-224) and 1.6.0 `manuallyExecute`
+    ///      (`receiverExecutionGasLimit`): 0 means no override, a non-zero value below the message's limit reverts
+    ///      before any state change, and the receiver call otherwise gets the override (OffRamp.sol:385). Allowed on
+    ///      the first attempt and on a retry. The type is `uint32`, the OffRamp 2.0 parameter type; it also fits 1.6,
+    ///      whose `uint256` limit no receiver can use beyond the block gas limit anyway.
+    function execute(SvmToEvmMessage calldata message, uint32 gasLimitOverride)
+        external
+        returns (bool success, bytes memory retData)
+    {
         if (message.sourceChainSelector != SOLANA_CHAIN_SELECTOR) {
             revert InvalidSourceChainSelector(message.sourceChainSelector);
         }
+        _checkGasLimitOverride(message, gasLimitOverride);
         Internal.MessageExecutionState originalState = s_executionStates[message.messageId];
         if (
             originalState != Internal.MessageExecutionState.UNTOUCHED
@@ -192,7 +202,7 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
 
         s_executionStates[message.messageId] = Internal.MessageExecutionState.IN_PROGRESS;
 
-        try this.executeSingleMessage(message) {
+        try this.executeSingleMessage(message, gasLimitOverride) {
             success = true;
         } catch (bytes memory err) {
             retData = err;
@@ -218,6 +228,19 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
         emit SvmMessageExecuted(message.messageId, message.sourceChainSelector, message.receiver, success, retData);
     }
 
+    /// @dev `InvalidGasLimitOverride` (OffRamp 2.0, OffRamp.sol:220-224) on a 2.0 lane, `InvalidManualExecutionGasLimit`
+    ///      (OffRamp 1.6.0 `manuallyExecute`) on a 1.6 lane.
+    function _checkGasLimitOverride(SvmToEvmMessage calldata message, uint32 gasLimitOverride) internal view {
+        if (gasLimitOverride == 0 || gasLimitOverride >= message.gasLimit) return;
+        if (ICCIPLocalRouterLaneVersion(ROUTER).getSvmLaneVersion() == uint8(SvmLaneVersion.V1_6)) {
+            revert InvalidManualExecutionGasLimit(message.sourceChainSelector, message.messageId, gasLimitOverride);
+        }
+        // The message's limit is a `uint256` here but a `uint32` in the 2.0 error. The override is a non-zero `uint32`
+        // below it, so the limit can only exceed `uint32` for a message no live 2.0 lane delivers (3,000,000 maximum):
+        // `toUint32` reverts for it instead of reporting a truncated limit.
+        revert InvalidGasLimitOverride(SafeCast.toUint32(message.gasLimit), gasLimitOverride);
+    }
+
     /// @inheritdoc ICCIPLocalSvmLane
     function getExecutionState(bytes32 messageId) external view returns (Internal.MessageExecutionState) {
         return s_executionStates[messageId];
@@ -227,7 +250,9 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
     /// @dev Mirrors OffRamp 2.0 `executeSingleMessage` (OffRamp.sol:308-390), in its order: receiver finality rule
     ///      (the CCV quorum step, :339-342), token release (:362), then the receiver call through the router (:381,
     ///      `_callReceiver` :393 reverts with `ReceiverError` when the router reports failure).
-    function executeSingleMessage(SvmToEvmMessage calldata message) external {
+    ///      The receiver call gets `gasLimitOverride` when it is non-zero, else `message.gasLimit` (:385); the
+    ///      token-only rule keeps using the message's own limit (:336).
+    function executeSingleMessage(SvmToEvmMessage calldata message, uint32 gasLimitOverride) external {
         if (msg.sender != address(this)) revert CanOnlySelfCall();
 
         bool isTokenOnlyTransfer = _isTokenOnlyTransfer(message.data.length, message.gasLimit, message.receiver);
@@ -243,6 +268,11 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
             destTokenAmounts[0] = _releaseToken(message);
         }
 
+        // OffRamp 2.0 decides token-only from the message's own limit and returns before the receiver call (:336, :378),
+        // so an override never turns a token-only message into a receiver call; the router applies the rule to the
+        // limit it is given, hence the message's own limit for a token-only message.
+        uint256 receiverGasLimit = (gasLimitOverride != 0 && !isTokenOnlyTransfer) ? gasLimitOverride : message.gasLimit;
+
         // The router applies the token-only rule itself and returns success without calling the receiver.
         (bool success, bytes memory retData,) = IRouter(ROUTER)
             .routeMessage(
@@ -254,7 +284,7 @@ contract CCIPLocalSvmLane is ICCIPLocalSvmLane {
                     destTokenAmounts: destTokenAmounts
                 }),
                 GAS_FOR_CALL_EXACT_CHECK,
-                message.gasLimit,
+                receiverGasLimit,
                 message.receiver
             );
         if (!success) revert ReceiverError(retData);

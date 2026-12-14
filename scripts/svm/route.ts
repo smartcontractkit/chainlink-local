@@ -155,9 +155,11 @@ async function checkLaneVersion(
 // ================================================================
 
 const LANE_EXECUTE = new Interface([
-  "function execute((bytes32 messageId, uint64 sourceChainSelector, uint64 sequenceNumber, bytes sender, address receiver, bytes data, uint256 gasLimit, bytes4 finality, bytes sourcePoolAddress, address destToken, uint256 amount, bytes extraData) message) returns (bool success, bytes retData)",
+  "function execute((bytes32 messageId, uint64 sourceChainSelector, uint64 sequenceNumber, bytes sender, address receiver, bytes data, uint256 gasLimit, bytes4 finality, bytes sourcePoolAddress, address destToken, uint256 amount, bytes extraData) message, uint32 gasLimitOverride) returns (bool success, bytes retData)",
   "event SvmMessageExecuted(bytes32 indexed messageId, uint64 indexed sourceChainSelector, address indexed receiver, bool success, bytes retData)",
   "error ReceiverError(bytes err)",
+  "error InvalidGasLimitOverride(uint32 messageGasLimit, uint32 gasLimitOverride)",
+  "error InvalidManualExecutionGasLimit(uint64 sourceChainSelector, bytes32 messageId, uint256 newLimit)",
   "event MsgExecuted(bool success, bytes retData, uint256 gasUsed)",
   "error InsufficientEscrow(address token, uint256 held, uint256 needed)",
   "error InvalidRemoteChainDecimals(bytes sourcePoolData)",
@@ -171,20 +173,22 @@ const CCIP_RECEIVE = new Interface([
   "function ccipReceive((bytes32 messageId, uint64 sourceChainSelector, bytes sender, bytes data, (address token, uint256 amount)[] destTokenAmounts) message)",
 ]);
 const ERROR_STRING = new Interface(["error Error(string reason)", "error Panic(uint256 code)"]);
-/** Gas on top of the message's `gasLimit` for the lane's own work: state, token release, the router call. */
+/** Largest `gasLimitOverride`: the lane takes a `uint32`, like OffRamp 2.0 `execute`. */
+const MAX_GAS_LIMIT_OVERRIDE = 0xffffffffn;
+/** Gas on top of the receiver's gas limit for the lane's own work: state, token release, the router call. */
 const EXECUTE_GAS_OVERHEAD = 2_000_000n;
 
 export interface RouteFromSvmResult {
   /** The Solana message id. */
   messageId: string;
   state: "Success" | "Failure";
-  /** The gas limit the message asked for the receiver. */
+  /** The gas limit of the receiver call: `gasLimitOverride` when given, else the one the message asked for. */
   gasLimit: bigint;
   /** Gas the receiver used, from the router's `MsgExecuted` event. Only for a Success. */
   gasUsed?: bigint;
   /**
    * For a Failure: the decoded revert data, e.g. the receiver's revert reason. A receiver that reverts with no data
-   * (what running out of gas looks like) says so and names `gasLimit`.
+   * (what running out of gas looks like) says so, names `gasLimit` and points at `gasLimitOverride`.
    */
   error?: string;
   evmTransactionHash: string;
@@ -245,7 +249,7 @@ async function failureReason(
   if (isEmptyReceiverError(laneRetData)) {
     return (
       `receiver ran out of gas or reverted without data (gas limit ${message.gasLimit}); ` +
-      `raise the gas limit of the send (extraArgs gasLimit) if it ran out of gas`
+      `if it ran out of gas, route it again with { gasLimitOverride } above ${message.gasLimit}`
     );
   }
   if (!laneRetData.startsWith(LANE_EXECUTE.getError("ReceiverError")!.selector)) return decodeRevert(laneRetData);
@@ -261,6 +265,15 @@ async function failureReason(
   return "receiver reverted; the lane's revert data is cut at 132 bytes and the reason could not be recovered";
 }
 
+export interface RouteFromSvmOptions {
+  /**
+   * Gas limit for the receiver of every message in the call, like the executor's override on the live OffRamps (2.0
+   * `execute`, 1.6 `manuallyExecute`). Use it to route again a message whose receiver ran out of gas. Default 0: the
+   * message's own `gasLimit`. A non-zero value below a message's `gasLimit` throws, as the OffRamp reverts.
+   */
+  gasLimitOverride?: bigint;
+}
+
 /**
  * Executes messages sent from Solana on the EVM side: `lane.execute(...)` for each, in order, like the OffRamp.
  *
@@ -271,13 +284,21 @@ async function failureReason(
  * All messages are checked before any is executed. Misuse throws: another destination chain, a router whose lane
  * version differs from `svm`'s, no message. A message the lane already executed successfully reverts
  * (`SkippedAlreadyExecutedMessage`), and so does a retry of a failed message that fails again. A receiver or token
- * failure does not throw: it returns `state: "Failure"` and the message can be routed again.
+ * failure does not throw: it returns `state: "Failure"` and the message can be routed again, with
+ * `{ gasLimitOverride }` when the receiver ran out of gas.
  */
 export async function routeFromSvm(
   svm: SvmLocal,
   lane: Contract,
   messages: SvmSentMessage | SvmSentMessage[] | string,
+  options: RouteFromSvmOptions = {},
 ): Promise<RouteFromSvmResult[]> {
+  const gasLimitOverride = options.gasLimitOverride ?? 0n;
+  if (typeof gasLimitOverride !== "bigint" || gasLimitOverride < 0n || gasLimitOverride > MAX_GAS_LIMIT_OVERRIDE) {
+    throw new Error(
+      `routeFromSvm: gasLimitOverride must be a bigint from 0 (no override) to ${MAX_GAS_LIMIT_OVERRIDE}, got ${String(gasLimitOverride)}`,
+    );
+  }
   const list = typeof messages === "string" ? await svm.sentMessages({ signature: messages }) : Array.isArray(messages) ? messages : [messages];
   if (list.length === 0) {
     throw new Error("routeFromSvm: no message to route; the transaction sent none through the Solana Router");
@@ -290,6 +311,14 @@ export async function routeFromSvm(
     }
     if (message.sourceChainSelector !== SVM_CHAIN_SELECTOR) {
       throw new Error(`routeFromSvm: message ${message.messageId} has source chain selector ${message.sourceChainSelector}, not Solana`);
+    }
+    // The lane reverts for it (InvalidGasLimitOverride on 2.0, InvalidManualExecutionGasLimit on 1.6); checked here so
+    // that no message of the call runs.
+    if (gasLimitOverride !== 0n && gasLimitOverride < message.gasLimit) {
+      throw new Error(
+        `routeFromSvm: gasLimitOverride ${gasLimitOverride} is below the gas limit ${message.gasLimit} of message ${message.messageId}, ` +
+          `which the OffRamp rejects (InvalidGasLimitOverride on CCIP 2.0, InvalidManualExecutionGasLimit on 1.6). Use 0 for no override, or at least ${message.gasLimit}`,
+      );
     }
   }
   const router = await checkLane(svm, lane, "routeFromSvm");
@@ -313,9 +342,10 @@ export async function routeFromSvm(
       amount: token ? token.amount : 0n,
       extraData: token ? hexlify(token.extraData) : "0x",
     };
+    const gasLimit = gasLimitOverride !== 0n ? gasLimitOverride : message.gasLimit;
     // An explicit gas limit: estimating would stop at the least gas that does not revert, and the lane does not revert
     // when the receiver runs out of gas, so the estimate could leave the receiver too little.
-    const transaction = await lane.getFunction("execute")(struct, { gasLimit: message.gasLimit + EXECUTE_GAS_OVERHEAD });
+    const transaction = await lane.getFunction("execute")(struct, gasLimitOverride, { gasLimit: gasLimit + EXECUTE_GAS_OVERHEAD });
     const receipt = (await transaction.wait()) as ContractTransactionReceipt;
     const executed = receipt.logs.flatMap((log) => {
       const parsed = log.address === laneAddress ? LANE_EXECUTE.parseLog({ topics: [...log.topics], data: log.data }) : null;
@@ -332,9 +362,9 @@ export async function routeFromSvm(
     results.push({
       messageId: message.messageId,
       state: success ? "Success" : "Failure",
-      gasLimit: message.gasLimit,
+      gasLimit,
       ...(gasUsed !== undefined && { gasUsed }),
-      ...(!success && { error: await failureReason(laneProvider(lane, "routeFromSvm"), router, struct, executed.retData as string) }),
+      ...(!success && { error: await failureReason(laneProvider(lane, "routeFromSvm"), router, { ...struct, gasLimit }, executed.retData as string) }),
       evmTransactionHash: receipt.hash,
       receipt,
     });
