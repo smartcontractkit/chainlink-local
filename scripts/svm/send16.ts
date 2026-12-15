@@ -193,7 +193,7 @@ export class Sender16 extends SendSupport<SendTokens16> {
     const { feeQuoter, router } = this;
     const config = (program: PublicKey) => pda([Buffer.from("config")], program);
     const billingConfig = (mint: PublicKey) => pda([Buffer.from("fee_billing_token_config"), mint.toBuffer()], feeQuoter);
-    const authority = send.sender.publicKey;
+    const authority = send.sender;
     const destChainSelector = this.fork ? send.destChainSelector! : EVM_CHAIN_SELECTOR;
     const evmSelector = new BN(destChainSelector.toString());
 

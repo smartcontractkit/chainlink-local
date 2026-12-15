@@ -321,6 +321,49 @@ the EVM destination (one chain, the Sepolia selector, 20-byte addresses) and the
 holders; fees are paid in SOL; on 2.0 only the Router's config names it). Delivery to the EVM chain is `CCIPLocalSvmLane`
 (see "Routing both ways"), with no commit, verifier or RMN check.
 
+## Your own Solana program
+
+`exampleReceiver()` is a stand-in. Your own program (Anchor or not) receives and sends the same way, through the real
+CCIP programs; `test/smoke/svm/fixtures/ccip-hello/src/lib.rs` is a complete Anchor example of both.
+
+**Receiving.** The OffRamp calls an instruction named `ccip_receive` (Anchor discriminator
+`[0x0b, 0xf4, 0x09, 0xf9, 0x2c, 0x53, 0x2f, 0xf5]`) with the message as `Any2SVMMessage { message_id: [u8; 32],
+source_chain_selector: u64, sender: Vec<u8>, data: Vec<u8>, token_amounts: Vec<SVMTokenAmount { token: Pubkey, amount:
+u64 }> }`. The first three accounts are the OffRamp's: its signer PDA (`["external_execution_config", your program id]`
+of the OffRamp program, a signer), the OffRamp program, and the Router's `["allowed_offramp", source chain selector
+(u64 LE), OffRamp]` PDA, which exists, owned by the Router, only for an OffRamp the Router allows. Check both PDAs
+against the Router you trust (stored at initialization: `svm.ccip.router`). Your own accounts follow, in the order of
+the message's `receiverAccounts` (or the `accounts` of `svmExtraArgs`). Load the program with
+`svm.deployProgram(path, programId)`, initialize it, and deliver to it with `deliver`, `routeToSvm` or a fork route.
+
+**Sending by CPI.** For a program that sends, `svm.sendInstruction` builds the Router instruction `send` would run, for
+a sender that signs elsewhere, typically your program's PDA:
+
+```ts
+const [ccipSender] = PublicKey.findProgramAddressSync([Buffer.from("ccip_sender")], programId);
+const routerInstruction = await svm.sendInstruction({ sender: ccipSender, receiver: evmAddress, data, gasLimit: 300_000n });
+// Your program forwards routerInstruction.keys and routerInstruction.data to the Router with invoke_signed (the PDA
+// signs) and first moves the fee, in SOL, to the PDA. Pass the keys as remaining accounts:
+const send = await program.methods.sendToEvm(routerInstruction.data, new BN(1_000_000_000))
+  .accounts({ owner: svm.payer.publicKey })
+  .remainingAccounts(routerInstruction.keys.map((key) => ({ ...key, isSigner: false })))
+  .instruction();
+// ...send it (see below), then:
+const [sent] = await svm.sentMessages({ signature });    // the message the Router emitted, sender = the PDA
+const [routed] = await routeFromSvm(svm, lane, sent);    // or routeForkFromSvm
+```
+
+- `sendInstruction` takes the options of `send`, with `sender` a `PublicKey`, and checks them the same way. It returns
+  `ccip_send_v2` (2.0) or `ccip_send` (1.6) with the sender marked as signer. Nothing is sent. On a fork it follows
+  `destChainSelector`, like `send`.
+- The sender pays the fee in native SOL, so fund the PDA before the CPI (the example moves `max_fee` lamports from its
+  owner). A token send also needs the PDA to approve the Router's fee billing signer
+  (`["fee_billing_signer"]` of the Router) for the amount, as `send` does for a wallet.
+- With the Router's accounts in it, the transaction can pass Solana's 1,232 bytes (on 2.0 it does, by about 20 bytes):
+  put the accounts in an address lookup table and send a v0 transaction. A table is usable from the slot after it is
+  extended, and the local Surfnet makes a slot per transaction, so send one more transaction before using it (the
+  smoke test's `sendWithLookupTable` does both).
+
 ## Routing both ways
 
 `routeToSvm` takes EVM -> Solana messages to the real OffRamp; `routeFromSvm` takes Solana -> EVM messages to the EVM

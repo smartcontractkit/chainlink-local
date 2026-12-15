@@ -73,6 +73,15 @@ export interface SvmSendOptions {
   destChainSelector?: bigint;
 }
 
+/** What `sendInstruction` takes: the `send()` options, with the sender as an address that signs elsewhere. */
+export interface SvmSendInstructionOptions extends Omit<SvmSendOptions, "sender"> {
+  /**
+   * The account that signs the Router instruction and pays the fee, in native SOL: typically your program's PDA,
+   * which signs it through CPI (`invoke_signed`), or a wallet that signs the transaction itself.
+   */
+  sender: PublicKey;
+}
+
 export interface SentMessagesOptions {
   /** Only the messages sent in this transaction. */
   signature?: string;
@@ -99,7 +108,7 @@ const MAX_SEND_DATA_BYTES = 600;
 
 /** The `send()` arguments both lanes validate the same way, with the optional ones defaulted. */
 export interface CheckedSend {
-  sender: Keypair;
+  sender: PublicKey;
   /** 20 raw bytes. */
   receiver: Buffer;
   data: Buffer;
@@ -109,10 +118,17 @@ export interface CheckedSend {
 }
 
 export function checkSendOptions(options: SvmSendOptions): CheckedSend {
-  const { sender, token } = options;
+  const { sender } = options;
   if (!(sender?.publicKey instanceof PublicKey) || !(sender.secretKey instanceof Uint8Array)) {
     throw new Error("send: sender must be a Keypair");
   }
+  return checkSendFields({ ...options, sender: sender.publicKey });
+}
+
+/** The checks of `send()` without the signer: the same rules, for `sendInstruction`. */
+export function checkSendFields(options: SvmSendInstructionOptions): CheckedSend {
+  const { sender, token } = options;
+  if (!(sender instanceof PublicKey)) throw new Error("sendInstruction: sender must be a PublicKey");
   const receiver = parseEvmAddress("send: receiver", options.receiver);
   if (options.data !== undefined && !(options.data instanceof Uint8Array)) throw new Error("send: data must be a Uint8Array");
   if ((options.data?.length ?? 0) > MAX_SEND_DATA_BYTES) {
@@ -170,12 +186,23 @@ export abstract class SendSupport<Tokens extends Pick<TokenOps, "assertSendable"
     this.baseline = newest?.signature;
   }
 
+  /**
+   * The Router instruction `send()` runs, for a sender that signs elsewhere: the account list (the sender marked as
+   * signer) and the data. Nothing is sent. A token send also needs the sender to approve the Router's fee billing
+   * signer for the amount first, as `send()` does.
+   */
+  async sendInstruction(options: SvmSendInstructionOptions): Promise<TransactionInstruction> {
+    const send = checkSendFields(options);
+    if (send.token) await this.tokens.assertSendable(send.token.mint, send.destChainSelector);
+    return this.buildSend(send);
+  }
+
   async send(options: SvmSendOptions): Promise<SvmSentMessage> {
     const send = checkSendOptions(options);
     if (send.token) await this.tokens.assertSendable(send.token.mint, send.destChainSelector);
     const { runtime } = this;
     const { payer, connection } = runtime;
-    const senderKey = send.sender.publicKey;
+    const senderKey = send.sender;
     // The fee is native SOL taken from the sender (and the nonce account's rent, on 1.6). As on a real chain, the
     // sender must already hold it; an unfunded sender fails with the Router's own error.
 
@@ -210,7 +237,7 @@ export abstract class SendSupport<Tokens extends Pick<TokenOps, "assertSendable"
       instructions,
     }).compileToV0Message([lookupTable]);
     const transaction = new VersionedTransaction(message);
-    transaction.sign(senderKey.equals(payer.publicKey) ? [payer] : [payer, send.sender]);
+    transaction.sign(senderKey.equals(payer.publicKey) ? [payer] : [payer, options.sender]);
 
     const outcome = await sendForOutcome(runtime, transaction);
     if (outcome.err !== null) {

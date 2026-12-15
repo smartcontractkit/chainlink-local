@@ -95,8 +95,9 @@ for (const ccipVersion of VERSIONS) {
         (error: Error) => error.message,
       );
       console.log(`[svm-result] unfunded sender@${ccipVersion}: ${unfunded}`);
-      // 1.6 fails in the Router's fee transfer; 2.0 already in its account resolution, which needs the sender to exist.
-      assert.match(unfunded, ccipVersion === "1.6" ? /send failed.*GetFee/ : /account resolution failed.*AccountNotFound/);
+      // Both fail when the Router takes the fee in SOL (the System Program's error 1, insufficient funds): 1.6 after
+      // the FeeQuoter's GetFee, 2.0 after its QuoteGasForExecV2.
+      assert.match(unfunded, ccipVersion === "1.6" ? /send failed.*GetFee/ : /send failed.*"Custom":1.*QuoteGasForExecV2/);
       await fund(fresh.publicKey);
       const freshSent = await svm.send({ sender: fresh, receiver: EVM_RECEIVER, data: Buffer.from("fresh") });
       assert.deepEqual(freshSent.sender, fresh.publicKey.toBytes());

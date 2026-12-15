@@ -248,7 +248,8 @@ export class Sender20 extends SendSupport {
       connection: this.runtime.connection,
       programId: router,
       idl: this.routerIdl,
-      payer: send.sender,
+      payer: this.runtime.payer.publicKey,
+      caller: send.sender,
       config: pda([Buffer.from(SEEDS.config)], router),
       ixData: encode(new Uint8Array(0)),
     });

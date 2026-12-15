@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Solana programs that send by CPI: `svm.sendInstruction(options)` returns the Router instruction `svm.send` would run
+  (`ccip_send_v2` on CCIP 2.0, `ccip_send` on 1.6) for a sender that signs elsewhere, such as a program's PDA. The
+  program forwards it to the Router with `invoke_signed`; `svm.sentMessages` and `routeFromSvm` then work as for a
+  wallet's send. "Your own Solana program" in `scripts/svm/README.md` covers receiving and sending from your own
+  program, with an Anchor example in `test/smoke/svm/fixtures/ccip-hello`.
+
 ## [0.3.2-beta] - 14 December 2026
 
 Solana (SVM) support, in beta. Published under the `beta` npm tag: `npm install @chainlink/local@0.3.2-beta`, or
@@ -1121,3 +1131,4 @@ to the tag.
 [0.3.0]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.0
 [0.3.1]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.1
 [0.3.2-beta]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.2-beta
+[Unreleased]: https://github.com/smartcontractkit/chainlink-local/compare/v0.3.2-beta...HEAD

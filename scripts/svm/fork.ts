@@ -19,7 +19,7 @@ import { rememberDeliveredToSolana } from "./route.ts";
 import { SvmRuntime } from "./runtime.ts";
 import { Sender16 } from "./send16.ts";
 import { Sender20 } from "./send20.ts";
-import type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
+import type { SentMessagesOptions, SvmSendInstructionOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 import { addressOf, sortedCommittee } from "./signatures.ts";
 import type { BurnMintToken, LinkTokenOptions } from "./tokens.ts";
 import { COMMITTEE_SIZE, COMMITTEE_THRESHOLD, loadPrograms } from "./trust.ts";
@@ -317,6 +317,12 @@ class SvmForkLanes implements SvmFork {
     const lane = this.laneOf(options.destChainSelector ?? this.lanes[0].selector, "send");
     if (lane.ccipVersion === "2.0") return this.local20.send(options);
     return this.lanes16("send").send({ ...options, destChainSelector: lane.selector });
+  }
+
+  async sendInstruction(options: SvmSendInstructionOptions): Promise<TransactionInstruction> {
+    const lane = this.laneOf(options.destChainSelector ?? this.lanes[0].selector, "sendInstruction");
+    if (lane.ccipVersion === "2.0") return this.local20.sendInstruction(options);
+    return this.lanes16("sendInstruction").sendInstruction({ ...options, destChainSelector: lane.selector });
   }
 
   /** The messages of both lanes: the Router's transactions are read once per lane, then ordered by slot. */

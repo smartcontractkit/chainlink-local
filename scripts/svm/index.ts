@@ -67,6 +67,6 @@ export type { SvmCluster, SvmFork, SvmForkOptions } from "./fork.ts";
 export type { EvmToSvmMessage } from "./local16.ts";
 export type { EvmForkConnection, SvmForkLane, SvmSend } from "./forkEvm.ts";
 export type { DeliverEncodedOptions, DeliverOptions, DeliverResult, RetryOptions, RetryResult, SvmLocal, SvmLocalOptions } from "./local.ts";
-export type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
+export type { SentMessagesOptions, SvmSendInstructionOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 export type { CcipVersion } from "./artifacts.ts";
 export type { BurnMintToken, DeliverToken, LinkTokenOptions } from "./tokens.ts";
