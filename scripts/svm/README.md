@@ -10,7 +10,7 @@ programs (OffRamp, Router, RMN Remote, FeeQuoter). The harness is imported from 
 In a Hardhat 3 project:
 
 ```sh
-npm i -D @chainlink/local@0.3.2-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0" "hardhat@^3.1.10" "@nomicfoundation/hardhat-ethers@^4.0.5"
+npm i -D @chainlink/local@0.3.3-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0" "hardhat@^3.1.10" "@nomicfoundation/hardhat-ethers@^4.0.5"
 ```
 
 Solana support is in beta, published under the `beta` npm tag from `0.3.2-beta`: a plain `npm i @chainlink/local`
@@ -668,7 +668,7 @@ Requirements: Foundry (`foundryup`; tested with 1.8.3), Node.js 22.18 or newer (
 package with its Solana peers, without Hardhat:
 
 ```sh
-npm i -D @chainlink/local@0.3.2-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0"
+npm i -D @chainlink/local@0.3.3-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0"
 ```
 
 In `foundry.toml`, set `libs = ["node_modules"]` and `evm_version = "cancun"`, plus `ffi = true` only for the

@@ -256,7 +256,7 @@ Use fork mode to test these against the real contracts.
 directions, through the real CCIP Solana programs (CCIP 2.0 and 1.6 lanes) running in a local Surfpool validator, or
 against live state on forks of Solana devnet and mainnet-beta. It is for Hardhat 3 and Foundry projects and runs on
 macOS (arm64, x64) and Linux x64 (glibc). It is published under the `beta` npm tag
-(`npm install @chainlink/local@0.3.2-beta`). See [scripts/svm/README.md](./scripts/svm/README.md) for installation and
+(`npm install @chainlink/local@0.3.3-beta`). See [scripts/svm/README.md](./scripts/svm/README.md) for installation and
 usage.
 
 ### Learn more
