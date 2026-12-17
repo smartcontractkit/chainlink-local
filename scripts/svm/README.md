@@ -324,17 +324,23 @@ holders; fees are paid in SOL; on 2.0 only the Router's config names it). Delive
 ## Your own Solana program
 
 `exampleReceiver()` is a stand-in. Your own program (Anchor or not) receives and sends the same way, through the real
-CCIP programs; `test/smoke/svm/fixtures/ccip-hello/src/lib.rs` is a complete Anchor example of both.
+CCIP programs. [`ccip_hello`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/fixtures/ccip-hello/src/lib.rs) is a complete Anchor example of
+both, and [`AnchorProgram.test.ts`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/AnchorProgram.test.ts) tests it on both lane versions.
 
-**Receiving.** The OffRamp calls an instruction named `ccip_receive` (Anchor discriminator
-`[0x0b, 0xf4, 0x09, 0xf9, 0x2c, 0x53, 0x2f, 0xf5]`) with the message as `Any2SVMMessage { message_id: [u8; 32],
-source_chain_selector: u64, sender: Vec<u8>, data: Vec<u8>, token_amounts: Vec<SVMTokenAmount { token: Pubkey, amount:
-u64 }> }`. The first three accounts are the OffRamp's: its signer PDA (`["external_execution_config", your program id]`
-of the OffRamp program, a signer), the OffRamp program, and the Router's `["allowed_offramp", source chain selector
-(u64 LE), OffRamp]` PDA, which exists, owned by the Router, only for an OffRamp the Router allows. Check both PDAs
-against the Router you trust (stored at initialization: `svm.ccip.router`). Your own accounts follow, in the order of
-the message's `receiverAccounts` (or the `accounts` of `svmExtraArgs`). Load the program with
-`svm.deployProgram(path, programId)`, initialize it, and deliver to it with `deliver`, `routeToSvm` or a fork route.
+**Receiving.** The OffRamp calls an instruction named `ccip_receive` (Anchor discriminator `[0x0b, 0xf4, 0x09, 0xf9,
+0x2c, 0x53, 0x2f, 0xf5]`) with the message as `Any2SVMMessage { message_id: [u8; 32], source_chain_selector: u64,
+sender: Vec<u8>, data: Vec<u8>, token_amounts: Vec<SVMTokenAmount { token: Pubkey, amount: u64 }> }`. The first three
+accounts are the OffRamp's: its signer PDA (`["external_execution_config", your program id]` of the OffRamp program, a
+signer), the OffRamp program, and the Router's `["allowed_offramp", source chain selector (u64 LE), OffRamp]` PDA,
+which exists, owned by the Router, only for an OffRamp the Router allows. Check both PDAs against the Router you trust
+(stored at initialization: `svm.ccip.router`). Both are needed: any program can sign its own signer PDA for your
+program, so the `allowed_offramp` check is what keeps out an OffRamp the Router never allowed (the test calls
+`ccip_receive` from such a fake OffRamp). Let only the program's upgrade authority initialize it, so nobody
+initializes it first with a Router of their own. These checks say where the call comes from, not who sent the message:
+check `source_chain_selector` and `sender` yourself if only some senders may reach you. Your own accounts follow, in
+the order of the message's `receiverAccounts` (or the `accounts` of `svmExtraArgs`). Load the program with
+`svm.deployProgram(path, programId)` (the payer becomes its upgrade authority), initialize it, and deliver to it with
+`deliver`, `routeToSvm` or a fork route.
 
 **Sending by CPI.** For a program that sends, `svm.sendInstruction` builds the Router instruction `send` would run, for
 a sender that signs elsewhere, typically your program's PDA:
@@ -344,11 +350,11 @@ const [ccipSender] = PublicKey.findProgramAddressSync([Buffer.from("ccip_sender"
 const routerInstruction = await svm.sendInstruction({ sender: ccipSender, receiver: evmAddress, data, gasLimit: 300_000n });
 // Your program forwards routerInstruction.keys and routerInstruction.data to the Router with invoke_signed (the PDA
 // signs) and first moves the fee, in SOL, to the PDA. Pass the keys as remaining accounts:
-const send = await program.methods.sendToEvm(routerInstruction.data, new BN(1_000_000_000))
+const send = await program.methods.sendToEvm(routerInstruction.data, new anchor.BN(1_000_000_000))
   .accounts({ owner: svm.payer.publicKey })
   .remainingAccounts(routerInstruction.keys.map((key) => ({ ...key, isSigner: false })))
   .instruction();
-// ...send it (see below), then:
+// Send it in a v0 transaction with an address lookup table and a 1,400,000 compute-unit limit (see below), then:
 const [sent] = await svm.sentMessages({ signature });    // the message the Router emitted, sender = the PDA
 const [routed] = await routeFromSvm(svm, lane, sent);    // or routeForkFromSvm
 ```
@@ -356,13 +362,18 @@ const [routed] = await routeFromSvm(svm, lane, sent);    // or routeForkFromSvm
 - `sendInstruction` takes the options of `send`, with `sender` a `PublicKey`, and checks them the same way. It returns
   `ccip_send_v2` (2.0) or `ccip_send` (1.6) with the sender marked as signer. Nothing is sent. On a fork it follows
   `destChainSelector`, like `send`.
-- The sender pays the fee in native SOL, so fund the PDA before the CPI (the example moves `max_fee` lamports from its
-  owner). A token send also needs the PDA to approve the Router's fee billing signer
+- The sender pays the fee in native SOL, so fund the PDA before the CPI: the example moves `max_fee` lamports from its
+  owner and returns what the Router did not take. On 1.6 the sender's first send to a chain also pays the rent of its
+  nonce account. The local fees are simulated and differ by lane (about 0.0007 SOL on 2.0 and 0.3 SOL on 1.6 for a
+  short message), so leave room. A token send also needs the PDA to approve the Router's fee billing signer
   (`["fee_billing_signer"]` of the Router) for the amount, as `send` does for a wallet.
 - With the Router's accounts in it, the transaction can pass Solana's 1,232 bytes (on 2.0 it does, by about 20 bytes):
-  put the accounts in an address lookup table and send a v0 transaction. A table is usable from the slot after it is
-  extended, and the local Surfnet makes a slot per transaction, so send one more transaction before using it (the
-  smoke test's `sendWithLookupTable` does both).
+  put the accounts in an address lookup table and send a v0 transaction. Extend the table 20 addresses at a time (an
+  extension carries 32 bytes per address; a token send has about 36). A table is usable from the slot after it is
+  extended, and the local Surfnet makes a slot per transaction, so send one more transaction before using it.
+  [`sendWithLookupTable`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/helpers/lookupTable.ts) does all of this, and
+  [`AnchorProgram.test.ts`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/AnchorProgram.test.ts) sets a 1,400,000 compute-unit limit before the program's
+  instruction.
 
 ## Routing both ways
 
@@ -445,7 +456,7 @@ for the Solana ones. A `Failure` is a delivery too and is not retried.
   the 2.0 bundle ships no such program. So the hook sends the reply from a funded wallet with `svm.send`, which is what
   the program would have sent.
 
-The repository's `test/smoke/svm/RouteFromSvm.test.ts` plays a ping-pong this way: its `SvmPingPong` contract
+The repository's [`RouteFromSvm.test.ts`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/RouteFromSvm.test.ts) plays a ping-pong this way: its `SvmPingPong` contract
 (`src/test/ccip/`, not part of the npm package) sends `count + 1` to the example receiver program on every message from
 Solana until `maxCount`, and the hook replies from a wallet.
 

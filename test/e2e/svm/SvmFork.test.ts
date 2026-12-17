@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import anchor from "@anchor-lang/core";
-import { Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import { ComputeBudgetProgram, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
 import { getAddress, getBytes, keccak256 } from "ethers";
 import { readIdl, resolveArtifacts } from "../../../scripts/svm/artifacts.ts";
 import { decodeMessage, encodeDestBlob, encodeMessage } from "../../../scripts/svm/codec.ts";
@@ -12,6 +12,7 @@ import { convertLegacyIdl } from "../../../scripts/svm/legacyIdl.ts";
 import { CCIP_PROGRAMS_1_6 } from "../../../scripts/svm/programs.ts";
 import { exampleReceiver, retryToSvm, startSvmFork, svmExtraArgs, type EvmToSvmMessage, type SvmCluster, type SvmFork } from "../../../scripts/svm/index.ts";
 import { PLACEHOLDER_OFFRAMP_2_0 } from "../../../scripts/svm/send20.ts";
+import { sendWithLookupTable } from "../../smoke/svm/helpers/lookupTable.ts";
 import { deployReceiver16 } from "./forkReceiver16.ts";
 
 const { AnchorProvider, Program, Wallet } = anchor;
@@ -234,7 +235,18 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
         assert.equal((await svm.connection.getAccountInfo(account))?.owner.toBase58(), TOKEN_2022.toBase58());
         assert.equal(await svm.tokenBalance(DEVNET_BNM, owner), 0n);
       });
+
+      it("sendInstruction builds a send the live Router accepts, signed by its sender", async () => {
+        const instruction = await svm.sendInstruction({ sender: wallet.publicKey, receiver: EVM_RECEIVER, data: Buffer.from("signed"), gasLimit: 250_000n });
+        const signature = await sendWithLookupTable(svm, [ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }), instruction], [wallet]);
+        const [sent] = await svm.sentMessages({ signature });
+        assert.equal(sent.ccipVersion, "2.0");
+        assert.equal(sent.destChainSelector, sourceChainSelector);
+        assert.deepEqual(sent.sender, wallet.publicKey.toBytes());
+        assert.equal(Buffer.from(sent.data).toString(), "signed");
+      });
     });
+
     describe("CCIP 1.6 lanes", () => {
       const [firstLane] = lanes16;
       let receiver16: Awaited<ReturnType<typeof exampleReceiver>>;
@@ -368,6 +380,16 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
           assert.ok((await svm.sentMessages()).some((message) => message.messageId === sent.messageId));
         });
       }
+
+      it("sendInstruction follows destChainSelector to a 1.6 lane", async () => {
+        const instruction = await svm.sendInstruction({ sender: wallet.publicKey, destChainSelector: firstLane.selector, receiver: EVM_RECEIVER, data: Buffer.from("signed 1.6") });
+        const signature = await sendWithLookupTable(svm, [ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }), instruction], [wallet]);
+        const [sent] = await svm.sentMessages({ signature });
+        assert.equal(sent.ccipVersion, "1.6");
+        assert.equal(sent.destChainSelector, firstLane.selector);
+        assert.equal(sent.nonce, 0n);
+        assert.equal(Buffer.from(sent.data).toString(), "signed 1.6");
+      });
 
       it("sends CCIP-BnM to Arbitrum Sepolia: the live pool burns it", async (t) => {
         if (cluster !== "devnet") return t.skip("CCIP-BnM exists on devnet only");

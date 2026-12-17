@@ -15,7 +15,8 @@ pub const CCIP_SENDER_SEED: &[u8] = b"ccip_sender";
 pub mod ccip_hello {
     use super::*;
 
-    /// Stores the CCIP Router this program trusts.
+    /// Stores the CCIP Router this program trusts. Only the program's upgrade authority may call it, so nobody can
+    /// initialize the program first, between its deployment and yours, with a Router of their own.
     pub fn initialize(ctx: Context<Initialize>, router: Pubkey) -> Result<()> {
         let state = &mut ctx.accounts.state;
         state.owner = ctx.accounts.owner.key();
@@ -23,7 +24,9 @@ pub mod ccip_hello {
         Ok(())
     }
 
-    /// Called by the CCIP OffRamp for every message sent to this program.
+    /// Called by the CCIP OffRamp for every message sent to this program. The account checks make sure the call comes
+    /// from an OffRamp the trusted Router allows; they do not check who sent the message. If only some senders may
+    /// reach your program, also check `message.source_chain_selector` and `message.sender` against your own allowlist.
     pub fn ccip_receive(ctx: Context<CcipReceive>, message: Any2SVMMessage) -> Result<()> {
         let state = &mut ctx.accounts.state;
         require!(!state.paused, HelloError::Paused);
@@ -38,7 +41,9 @@ pub mod ccip_hello {
 
     /// Sends a message to an EVM chain through the CCIP Router, signed by this program's `ccip_sender` PDA.
     /// `router_data` and the remaining accounts are the Router instruction `svm.sendInstruction` built for that PDA.
-    /// `max_fee` lamports move from the owner to the PDA first: the Router takes its fee from the PDA.
+    /// `max_fee` lamports move from the owner to the PDA first, as the Router takes its fee from the PDA; whatever it
+    /// does not take goes back to the owner. Only the owner may call this: the PDA signs any Router instruction it is
+    /// given, so do not open it to other callers without checking what they send.
     pub fn send_to_evm<'info>(ctx: Context<'info, SendToEvm<'info>>, router_data: Vec<u8>, max_fee: u64) -> Result<()> {
         anchor_lang::system_program::transfer(
             CpiContext::new(
@@ -66,6 +71,21 @@ pub mod ccip_hello {
         };
         let seeds: &[&[u8]] = &[CCIP_SENDER_SEED, &[ctx.bumps.ccip_sender]];
         anchor_lang::solana_program::program::invoke_signed(&instruction, ctx.remaining_accounts, &[seeds])?;
+        // Return what the Router did not take, so no SOL is left in the PDA.
+        let unspent = ctx.accounts.ccip_sender.lamports();
+        if unspent > 0 {
+            anchor_lang::system_program::transfer(
+                CpiContext::new_with_signer(
+                    ctx.accounts.system_program.key(),
+                    anchor_lang::system_program::Transfer {
+                        from: ctx.accounts.ccip_sender.to_account_info(),
+                        to: ctx.accounts.owner.to_account_info(),
+                    },
+                    &[seeds],
+                ),
+                unspent,
+            )?;
+        }
         ctx.accounts.state.sent += 1;
         Ok(())
     }
@@ -84,6 +104,10 @@ pub struct Initialize<'info> {
     #[account(mut)]
     pub owner: Signer<'info>,
     pub system_program: Program<'info, System>,
+    #[account(constraint = program.programdata_address()? == Some(program_data.key()))]
+    pub program: Program<'info, crate::program::CcipHello>,
+    #[account(constraint = program_data.upgrade_authority_address == Some(owner.key()) @ HelloError::Unauthorized)]
+    pub program_data: Account<'info, ProgramData>,
 }
 
 #[derive(Accounts)]
@@ -173,4 +197,6 @@ pub enum HelloError {
     Paused,
     #[msg("The message data is longer than 256 bytes")]
     DataTooLong,
+    #[msg("Only the program's upgrade authority can initialize it")]
+    Unauthorized,
 }

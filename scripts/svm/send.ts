@@ -55,7 +55,7 @@ export interface SvmSentMessage {
 }
 
 export interface SvmSendOptions {
-  /** Signs the send and pays the fee, in native SOL. Topped up with SOL when it holds less than 1. */
+  /** Signs the send and pays the fee, in native SOL. Fund it first: a sender without enough SOL fails. */
   sender: Keypair;
   /** `0x` + 20-byte EVM address. */
   receiver: string;
@@ -122,30 +122,30 @@ export function checkSendOptions(options: SvmSendOptions): CheckedSend {
   if (!(sender?.publicKey instanceof PublicKey) || !(sender.secretKey instanceof Uint8Array)) {
     throw new Error("send: sender must be a Keypair");
   }
-  return checkSendFields({ ...options, sender: sender.publicKey });
+  return checkSendFields({ ...options, sender: sender.publicKey }, "send");
 }
 
-/** The checks of `send()` without the signer: the same rules, for `sendInstruction`. */
-export function checkSendFields(options: SvmSendInstructionOptions): CheckedSend {
+/** The checks of `send()` without the signer: the same rules, for `sendInstruction`. `name` prefixes the errors. */
+export function checkSendFields(options: SvmSendInstructionOptions, name = "sendInstruction"): CheckedSend {
   const { sender, token } = options;
-  if (!(sender instanceof PublicKey)) throw new Error("sendInstruction: sender must be a PublicKey");
-  const receiver = parseEvmAddress("send: receiver", options.receiver);
-  if (options.data !== undefined && !(options.data instanceof Uint8Array)) throw new Error("send: data must be a Uint8Array");
+  if (!(sender instanceof PublicKey)) throw new Error(`${name}: sender must be a PublicKey`);
+  const receiver = parseEvmAddress(`${name}: receiver`, options.receiver);
+  if (options.data !== undefined && !(options.data instanceof Uint8Array)) throw new Error(`${name}: data must be a Uint8Array`);
   if ((options.data?.length ?? 0) > MAX_SEND_DATA_BYTES) {
-    throw new Error(`send: data is ${options.data!.length} bytes; a send is one Solana transaction and carries at most ${MAX_SEND_DATA_BYTES} bytes of data`);
+    throw new Error(`${name}: data is ${options.data!.length} bytes; a send is one Solana transaction and carries at most ${MAX_SEND_DATA_BYTES} bytes of data`);
   }
   const gasLimit = options.gasLimit ?? DEFAULT_SEND_GAS_LIMIT;
   if (typeof gasLimit !== "bigint" || gasLimit < 0n || gasLimit > MAX_UINT32) {
-    throw new Error(`send: gasLimit must be a bigint in 0..2^32-1, got ${String(gasLimit)}`);
+    throw new Error(`${name}: gasLimit must be a bigint in 0..2^32-1, got ${String(gasLimit)}`);
   }
   if (token !== undefined) {
-    if (!(token.mint instanceof PublicKey)) throw new Error("send: token.mint must be a PublicKey");
+    if (!(token.mint instanceof PublicKey)) throw new Error(`${name}: token.mint must be a PublicKey`);
     if (typeof token.amount !== "bigint" || token.amount <= 0n || token.amount > MAX_UINT64) {
-      throw new Error(`send: token.amount must be a bigint in 1..2^64-1 (mint decimals), got ${String(token.amount)}`);
+      throw new Error(`${name}: token.amount must be a bigint in 1..2^64-1 (mint decimals), got ${String(token.amount)}`);
     }
   }
   if (options.destChainSelector !== undefined && (typeof options.destChainSelector !== "bigint" || options.destChainSelector <= 0n || options.destChainSelector > MAX_UINT64)) {
-    throw new Error(`send: destChainSelector must be a bigint chain selector, got ${String(options.destChainSelector)}`);
+    throw new Error(`${name}: destChainSelector must be a bigint chain selector, got ${String(options.destChainSelector)}`);
   }
   return { sender, receiver, data: Buffer.from(options.data ?? []), gasLimit, token, destChainSelector: options.destChainSelector };
 }

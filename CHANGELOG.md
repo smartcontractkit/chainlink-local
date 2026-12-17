@@ -6,11 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.3-beta] - 15 December 2026
+## [0.3.3-beta] - 16 December 2026
 
 Solana programs that send through CCIP by CPI. Published under the `beta` npm tag:
 `npm install @chainlink/local@0.3.3-beta`, or `forge install smartcontractkit/chainlink-local@v0.3.3-beta`. No breaking
-changes since `0.3.2-beta`.
+API changes since `0.3.2-beta`; one error message changes (see Changed).
 
 ### Dependencies
 
@@ -25,7 +25,15 @@ changes since `0.3.2-beta`.
   (`ccip_send_v2` on CCIP 2.0, `ccip_send` on 1.6) for a sender that signs elsewhere, such as a program's PDA. The
   program forwards it to the Router with `invoke_signed`; `svm.sentMessages` and `routeFromSvm` then work as for a
   wallet's send. "Your own Solana program" in `scripts/svm/README.md` covers receiving and sending from your own
-  program, with an Anchor example in `test/smoke/svm/fixtures/ccip-hello`.
+  program, with an Anchor example in
+  [`test/smoke/svm/fixtures/ccip-hello`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/fixtures/ccip-hello/src/lib.rs).
+
+### Changed
+
+- On CCIP 2.0, `svm.send` from a wallet without enough SOL now fails when the Router takes the fee, as on 1.6, instead
+  of earlier in account resolution with `AccountNotFound`: account resolution simulates with the runtime's payer and
+  resolves for the sender. A failed SOL transfer is now named in the error on both lanes:
+  `…: Transfer: insufficient lamports <have>, need <need>; fund the sender with SOL`.
 
 ## [0.3.2-beta] - 14 December 2026
 

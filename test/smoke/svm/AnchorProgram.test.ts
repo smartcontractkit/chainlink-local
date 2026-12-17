@@ -5,19 +5,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { after, before, describe, it } from "node:test";
 import anchor from "@anchor-lang/core";
-import {
-  AddressLookupTableProgram,
-  ComputeBudgetProgram,
-  Keypair,
-  PublicKey,
-  SystemProgram,
-  Transaction,
-  TransactionMessage,
-  VersionedTransaction,
-  type TransactionInstruction,
-} from "@solana/web3.js";
+import { ComputeBudgetProgram, Keypair, PublicKey, Transaction } from "@solana/web3.js";
 import { network } from "hardhat";
 import { routeFromSvm, routeToSvm, startSvmLocal, svmExtraArgs, type CcipVersion, type SvmLocal } from "../../../scripts/svm/index.ts";
+import { sendWithLookupTable } from "./helpers/lookupTable.ts";
 
 const FIXTURE = new URL("./fixtures/ccip-hello/", import.meta.url);
 const idl = JSON.parse(fs.readFileSync(new URL("ccip_hello.json", FIXTURE), "utf8"));
@@ -25,31 +16,24 @@ const programPath = new URL("ccip_hello.so", FIXTURE).pathname;
 const programId = new PublicKey(idl.address);
 const [state] = PublicKey.findProgramAddressSync([Buffer.from("state")], programId);
 const [ccipSender] = PublicKey.findProgramAddressSync([Buffer.from("ccip_sender")], programId);
+const FAKE_OFFRAMP = new URL("./fixtures/fake-offramp/", import.meta.url);
+const fakeOffRampIdl = JSON.parse(fs.readFileSync(new URL("fake_offramp.json", FAKE_OFFRAMP), "utf8"));
+const fakeOffRampPath = new URL("fake_offramp.so", FAKE_OFFRAMP).pathname;
+const fakeOffRampId = new PublicKey(fakeOffRampIdl.address);
+const BPF_LOADER_UPGRADEABLE = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
+const [programData] = PublicKey.findProgramAddressSync([programId.toBuffer()], BPF_LOADER_UPGRADEABLE);
 const SOLANA_SELECTOR = 16423721717087811551n;
+/** The EVM chain the local lanes deliver from, as the Router's `allowed_offramp` seed: u64 little-endian. */
+const EVM_SELECTOR = 16015286601757825753n;
+const selectorSeed = (selector: bigint) => {
+  const seed = Buffer.alloc(8);
+  seed.writeBigUInt64LE(selector);
+  return seed;
+};
 const EVM_SENDER = Buffer.from("1111111111111111111111111111111111111111", "hex");
 const VERSIONS: CcipVersion[] = ["2.0", "1.6"];
 const LANE_VERSION = { "2.0": 0, "1.6": 1 } as const;
 const ONE_SOL = 1_000_000_000;
-
-/** A v0 transaction with its accounts in a new address lookup table: a CPI send carries all of the Router's accounts. */
-async function sendWithLookupTable(svm: SvmLocal, instructions: TransactionInstruction[]): Promise<string> {
-  const { connection, payer } = svm;
-  const [create, table] = AddressLookupTableProgram.createLookupTable({ authority: payer.publicKey, payer: payer.publicKey, recentSlot: await connection.getSlot("finalized") });
-  const addresses = [...new Set(instructions.flatMap((ix) => ix.keys.map((key) => key.pubkey.toBase58())))].map((key) => new PublicKey(key));
-  const extend = AddressLookupTableProgram.extendLookupTable({ lookupTable: table, authority: payer.publicKey, payer: payer.publicKey, addresses });
-  await svm.sendAndConfirm(new Transaction().add(create, extend));
-  // A table is usable from the slot after it is extended, and Surfnet makes a slot per transaction.
-  await svm.sendAndConfirm(new Transaction().add(SystemProgram.transfer({ fromPubkey: payer.publicKey, toPubkey: payer.publicKey, lamports: 0 })));
-  const lookupTable = (await connection.getAddressLookupTable(table)).value!;
-  const message = new TransactionMessage({ payerKey: payer.publicKey, recentBlockhash: (await connection.getLatestBlockhash()).blockhash, instructions }).compileToV0Message([lookupTable]);
-  const transaction = new VersionedTransaction(message);
-  transaction.sign([payer]);
-  const signature = await connection.sendTransaction(transaction);
-  await connection.confirmTransaction(signature, "confirmed");
-  const confirmed = await connection.getTransaction(signature, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
-  if (confirmed?.meta?.err) throw new Error(`transaction failed: ${JSON.stringify(confirmed.meta.err)}\n${(confirmed.meta.logMessages ?? []).join("\n")}`);
-  return signature;
-}
 
 for (const ccipVersion of VERSIONS) {
   describe(`CCIP ${ccipVersion}: your own Anchor program receives and sends`, () => {
@@ -76,7 +60,12 @@ for (const ccipVersion of VERSIONS) {
       svm = await startSvmLocal({ ccipVersion });
       await svm.deployProgram(programPath, programId);
       program = new anchor.Program(idl, new anchor.AnchorProvider(svm.connection, new anchor.Wallet(svm.payer), { commitment: "confirmed" }));
-      await svm.sendAndConfirm(new Transaction().add(await program.methods.initialize(svm.ccip.router).accounts({ owner: owner() }).instruction()));
+      // Only the upgrade authority (deployProgram makes it the payer) may initialize: a stranger cannot take it over.
+      const stranger = Keypair.generate();
+      await svm.connection.confirmTransaction(await svm.connection.requestAirdrop(stranger.publicKey, ONE_SOL), "confirmed");
+      const takeover = await program.methods.initialize(svm.ccip.router).accounts({ owner: stranger.publicKey, programData }).instruction();
+      await assert.rejects(svm.sendAndConfirm(new Transaction().add(takeover), [stranger]), /Error Code: Unauthorized/);
+      await svm.sendAndConfirm(new Transaction().add(await program.methods.initialize(svm.ccip.router).accounts({ owner: owner(), programData }).instruction()));
     });
 
     after(() => svm?.stop());
@@ -104,11 +93,49 @@ for (const ccipVersion of VERSIONS) {
     });
 
     it("rejects a ccip_receive that the OffRamp did not sign", async () => {
+      // Only the authority is wrong: the source chain is one the Router allows the OffRamp for, so allowed_offramp is
+      // the real PDA, and the failure must be the authority's seeds check.
+      const [allowedOfframp] = PublicKey.findProgramAddressSync(
+        [Buffer.from("allowed_offramp"), selectorSeed(EVM_SELECTOR), svm.ccip.offRamp.toBuffer()],
+        svm.ccip.router,
+      );
+      assert.ok((await svm.connection.getAccountInfo(allowedOfframp))?.owner.equals(svm.ccip.router), "the Router allows the OffRamp");
+      const receivedBefore = (await helloState()).received.toString();
       const ix = await program.methods
-        .ccipReceive({ messageId: Array(32).fill(0), sourceChainSelector: new anchor.BN(1), sender: Buffer.alloc(20), data: Buffer.from("spoof"), tokenAmounts: [] })
-        .accountsPartial({ authority: owner(), offrampProgram: svm.ccip.offRamp, allowedOfframp: SystemProgram.programId, state })
+        .ccipReceive({ messageId: Array(32).fill(0), sourceChainSelector: new anchor.BN(EVM_SELECTOR.toString()), sender: EVM_SENDER, data: Buffer.from("spoof"), tokenAmounts: [] })
+        .accountsPartial({ authority: owner(), offrampProgram: svm.ccip.offRamp, allowedOfframp, state })
         .instruction();
-      await assert.rejects(svm.sendAndConfirm(new Transaction().add(ix)));
+      await assert.rejects(svm.sendAndConfirm(new Transaction().add(ix)), (error: Error) => {
+        assert.match(error.message + JSON.stringify((error as { logs?: string[] }).logs ?? []), /caused by account: authority\. Error Code: ConstraintSeeds/);
+        return true;
+      });
+      assert.equal((await helloState()).received.toString(), receivedBefore, "nothing was received");
+    });
+
+    it("rejects a ccip_receive from an OffRamp the Router does not allow", async () => {
+      // fake_offramp signs its own ["external_execution_config", program] PDA, as any program can, so the authority
+      // check passes; the Router has no allowed_offramp PDA for it, so the program's allowed_offramp check refuses.
+      await svm.deployProgram(fakeOffRampPath, fakeOffRampId);
+      const fakeOffRamp = new anchor.Program(fakeOffRampIdl, new anchor.AnchorProvider(svm.connection, new anchor.Wallet(svm.payer), { commitment: "confirmed" }));
+      const [fakeAuthority] = PublicKey.findProgramAddressSync([Buffer.from("external_execution_config"), programId.toBuffer()], fakeOffRampId);
+      const [allowedOfframp] = PublicKey.findProgramAddressSync([Buffer.from("allowed_offramp"), selectorSeed(EVM_SELECTOR), fakeOffRampId.toBuffer()], svm.ccip.router);
+      const receivedBefore = (await helloState()).received.toString();
+      const data = program.coder.instruction.encode("ccipReceive", {
+        message: { messageId: Array(32).fill(0), sourceChainSelector: new anchor.BN(EVM_SELECTOR.toString()), sender: EVM_SENDER, data: Buffer.from("fake"), tokenAmounts: [] },
+      });
+      const ix = await fakeOffRamp.methods
+        .callReceiver(data)
+        .accountsPartial({ authority: fakeAuthority, thisProgram: fakeOffRampId, receiverProgram: programId })
+        .remainingAccounts([
+          { pubkey: allowedOfframp, isSigner: false, isWritable: false },
+          { pubkey: state, isSigner: false, isWritable: true },
+        ])
+        .instruction();
+      await assert.rejects(svm.sendAndConfirm(new Transaction().add(ix)), (error: Error) => {
+        assert.match(error.message + JSON.stringify((error as { logs?: string[] }).logs ?? []), /caused by account: allowed_offramp\. Error Code: InvalidCaller/);
+        return true;
+      });
+      assert.equal((await helloState()).received.toString(), receivedBefore, "nothing was received");
     });
 
     it("receives a Solidity ccipSend routed with routeToSvm", async () => {
@@ -137,6 +164,7 @@ for (const ccipVersion of VERSIONS) {
       assert.equal(Buffer.from(sent.data).toString(), "from a program");
       assert.equal(sent.gasLimit, 300_000n);
       assert.equal((await helloState()).sent.toString(), "1");
+      assert.equal(await svm.connection.getBalance(ccipSender), 0, "the program returned the unspent fee to the owner");
 
       const [routed] = await routeFromSvm(svm, lane, sent);
       assert.equal(routed.state, "Success", routed.error);
@@ -146,7 +174,8 @@ for (const ccipVersion of VERSIONS) {
 
     it("sendInstruction checks its options as send does", async () => {
       await assert.rejects(svm.sendInstruction({ sender: Keypair.generate() as never, receiver: await evmReceiver.getAddress() }), /sender must be a PublicKey/);
-      await assert.rejects(svm.sendInstruction({ sender: ccipSender, receiver: "0x1234" }), /receiver/);
+      await assert.rejects(svm.sendInstruction({ sender: ccipSender, receiver: "0x1234" }), /^Error: sendInstruction: receiver/);
+      await assert.rejects(svm.sendInstruction({ sender: ccipSender, receiver: await evmReceiver.getAddress(), gasLimit: -1n }), /^Error: sendInstruction: gasLimit/);
     });
   });
 }

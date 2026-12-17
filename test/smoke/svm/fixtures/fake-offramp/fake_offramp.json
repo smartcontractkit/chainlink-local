@@ -1,0 +1,46 @@
+{
+  "address": "BTJS1ZG3N3i8TP617x9LUhWz65Bti8Npuap8XfhRnFgG",
+  "metadata": {
+    "name": "fake_offramp",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Created with Anchor"
+  },
+  "instructions": [
+    {
+      "name": "call_receiver",
+      "docs": [
+        "Calls `receiver_program` with `data` (an encoded `ccip_receive`): its own signer PDA and its own id first, as",
+        "the real OffRamp does, then the remaining accounts (the receiver's `allowed_offramp` and its own accounts)."
+      ],
+      "discriminator": [
+        121,
+        67,
+        5,
+        50,
+        123,
+        9,
+        22,
+        235
+      ],
+      "accounts": [
+        {
+          "name": "authority"
+        },
+        {
+          "name": "this_program",
+          "address": "BTJS1ZG3N3i8TP617x9LUhWz65Bti8Npuap8XfhRnFgG"
+        },
+        {
+          "name": "receiver_program"
+        }
+      ],
+      "args": [
+        {
+          "name": "data",
+          "type": "bytes"
+        }
+      ]
+    }
+  ]
+}
