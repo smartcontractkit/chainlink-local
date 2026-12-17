@@ -64,6 +64,8 @@ const TYPE_AND_VERSION = ["function typeAndVersion() view returns (string)"];
 /** The live 2.0 OffRamp the chain's Router has for Solana, if any: a chain can have a 1.6 and a 2.0 one side by side. */
 async function offRamp20(connection: Fork, lane: Lane): Promise<string | undefined> {
   const { provider } = connection.ethers;
+  // EDR refuses an eth_call on a fresh fork of some chains until a block is mined on top of the fork block.
+  await connection.provider.request({ method: "evm_mine", params: [] });
   const router = new Contract(lane.router, ["function getOffRamps() view returns (tuple(uint64 sourceChainSelector, address offRamp)[])"], provider);
   for (const entry of (await router.getOffRamps()) as { sourceChainSelector: bigint; offRamp: string }[]) {
     if (entry.sourceChainSelector !== lane.solanaChainSelector) continue;
@@ -125,6 +127,7 @@ for (const fork of FORKS) {
       const connection = await connectFork(fork);
       const { ethers } = connection;
       const lane = SVM_FORK_LANES[fork.chainId];
+      await connection.provider.request({ method: "evm_mine", params: [] }); // see offRamp20
       const onRamp = await new Contract(lane.router, ["function getOnRamp(uint64) view returns (address)"], ethers.provider).getOnRamp(lane.solanaChainSelector);
       const onRampVersion: string = await new Contract(onRamp, TYPE_AND_VERSION, ethers.provider).typeAndVersion();
       if (!onRampVersion.startsWith("OnRamp 2.")) return t.skip("the live OnRamp to Solana is not CCIP 2.0");

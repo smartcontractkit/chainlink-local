@@ -24,6 +24,8 @@ const LANES = [
 /** Whether the live OnRamp the chain's Router has for Solana is CCIP 1.6. */
 async function sends16(connection: Connection, lane: (typeof SVM_FORK_LANES)[number]): Promise<boolean> {
   const { provider } = connection.ethers;
+  // EDR refuses an eth_call on a fresh fork of some chains until a block is mined on top of the fork block.
+  await connection.provider.request({ method: "evm_mine", params: [] });
   const onRamp = await new Contract(lane.router, ["function getOnRamp(uint64) view returns (address)"], provider).getOnRamp(lane.solanaChainSelector);
   const version: string = await new Contract(onRamp, ["function typeAndVersion() view returns (string)"], provider).typeAndVersion();
   return version.startsWith("OnRamp 1.6");
