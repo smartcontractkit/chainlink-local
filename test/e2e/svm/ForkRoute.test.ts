@@ -1,9 +1,9 @@
 // Fork mode end to end, both directions, through the live programs on both sides: a real `ccipSend` on a Hardhat 3 fork
 // of Ethereum Sepolia (or Ethereum mainnet) goes through the live Router and OnRamp, and `routeForkToSvm` delivers the
 // OnRamp's own message on a fork of Solana devnet (or mainnet-beta); a real `svm.send` through the live Solana Router
-// is delivered by `routeForkFromSvm` through the live EVM OffRamp. The same on the CCIP 1.6 lane of Arbitrum Sepolia and
+// is delivered by `routeForkFromSvm` through the live EVM OffRamp. The same on the CCIP 1.6 lane of Base Sepolia and
 // devnet. Run with `npm run test:svm-fork-evm`; needs ETHEREUM_SEPOLIA_RPC_URL, ETHEREUM_MAINNET_RPC_URL and
-// ARBITRUM_SEPOLIA_RPC_URL in the environment (Solana uses SOLANA_DEVNET_RPC_URL / SOLANA_MAINNET_RPC_URL when set, else
+// BASE_SEPOLIA_RPC_URL in the environment (Solana uses SOLANA_DEVNET_RPC_URL / SOLANA_MAINNET_RPC_URL when set, else
 // its public endpoints).
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
@@ -29,7 +29,7 @@ const { AnchorProvider, Program, Wallet } = anchor;
 
 const TOKEN_2022 = new PublicKey("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
-const PAIRS16 = [{ networkName: "arbitrumSepoliaFork", rpcVariable: "ARBITRUM_SEPOLIA_RPC_URL", chainId: 421614, cluster: "devnet" }] as const;
+const PAIRS16 = [{ networkName: "baseSepoliaFork", rpcVariable: "BASE_SEPOLIA_RPC_URL", chainId: 84532, cluster: "devnet" }] as const;
 
 const PAIRS = [
   { networkName: "sepoliaFork", rpcVariable: "ETHEREUM_SEPOLIA_RPC_URL", chainId: 11155111, cluster: "devnet" },
@@ -107,7 +107,7 @@ for (const pair of PAIRS) {
     });
 
     it("delivers a real ccipSend of CCIP-BnM to a Token-2022 account, scaled to 9 decimals", async (t) => {
-      if (!lane.ccipBnM) return t.skip("CCIP-BnM exists on Sepolia and devnet only");
+      if (!lane.ccipBnM) return t.skip("CCIP-BnM exists on the testnets only");
       const SEPOLIA_BNM = lane.ccipBnM.evmToken;
       const DEVNET_BNM = new PublicKey(lane.ccipBnM.solanaMint);
       const bnm = await ethers.getContractAt("BurnMintERC677Helper", SEPOLIA_BNM);
@@ -130,7 +130,14 @@ for (const pair of PAIRS) {
 
     it("sends from Solana and delivers through the live EVM OffRamp", async () => {
       const evmReceiver = await ethers.deployContract("SvmMessageReceiver", [lane.router]);
-      const sent = await svm.send({ sender: svm.payer, receiver: await evmReceiver.getAddress(), data: Buffer.from("hello from solana"), gasLimit: 300_000n });
+      const sent = await svm.send({
+        sender: svm.payer,
+        receiver: await evmReceiver.getAddress(),
+        data: Buffer.from("hello from solana"),
+        gasLimit: 300_000n,
+        destChainSelector: lane.evmChainSelector,
+      });
+      assert.equal(sent.ccipVersion, "2.0");
       assert.equal(sent.destChainSelector, lane.evmChainSelector);
 
       const [result] = await routeForkFromSvm(connection, sent);
@@ -142,7 +149,7 @@ for (const pair of PAIRS) {
     });
 
     it("sends CCIP-BnM from Solana: the live Solana pool burns, the live EVM pool mints", async (t) => {
-      if (!lane.ccipBnM) return t.skip("CCIP-BnM exists on Sepolia and devnet only");
+      if (!lane.ccipBnM) return t.skip("CCIP-BnM exists on the testnets only");
       const mint = new PublicKey(lane.ccipBnM.solanaMint);
       const bnm = await ethers.getContractAt("BurnMintERC677Helper", lane.ccipBnM.evmToken);
       const evmReceiver = await ethers.deployContract("SvmMessageReceiver", [lane.router]);
@@ -156,6 +163,7 @@ for (const pair of PAIRS) {
         data: Buffer.from("with bnm"),
         gasLimit: 500_000n, // the receiver also stores the token amounts
         token: { mint, amount: 10n ** 9n },
+        destChainSelector: lane.evmChainSelector,
       });
       assert.equal(await svm.tokenBalance(mint, wallet.publicKey), 0n);
 

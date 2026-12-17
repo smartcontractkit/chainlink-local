@@ -4,12 +4,12 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import anchor from "@anchor-lang/core";
-import { ComputeBudgetProgram, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction } from "@solana/web3.js";
+import { ComputeBudgetProgram, Keypair, LAMPORTS_PER_SOL, PublicKey, SystemProgram, Transaction, type Connection } from "@solana/web3.js";
 import { getAddress, getBytes, keccak256 } from "ethers";
 import { readIdl, resolveArtifacts } from "../../../scripts/svm/artifacts.ts";
 import { decodeMessage, encodeDestBlob, encodeMessage } from "../../../scripts/svm/codec.ts";
 import { convertLegacyIdl } from "../../../scripts/svm/legacyIdl.ts";
-import { CCIP_PROGRAMS_1_6 } from "../../../scripts/svm/programs.ts";
+import { CCIP_PROGRAMS, CCIP_PROGRAMS_1_6 } from "../../../scripts/svm/programs.ts";
 import { exampleReceiver, retryToSvm, startSvmFork, svmExtraArgs, type EvmToSvmMessage, type SvmCluster, type SvmFork } from "../../../scripts/svm/index.ts";
 import { PLACEHOLDER_OFFRAMP_2_0 } from "../../../scripts/svm/send20.ts";
 import { sendWithLookupTable } from "../../smoke/svm/helpers/lookupTable.ts";
@@ -17,31 +17,33 @@ import { deployReceiver16 } from "./forkReceiver16.ts";
 
 const { AnchorProvider, Program, Wallet } = anchor;
 
-const CLUSTERS: { cluster: SvmCluster; chainSelector: bigint; sourceChainSelector: bigint; lanes16: { chain: string; selector: bigint }[] }[] = [
+/** An EVM chain other than the cluster's default one, and its CCIP-BnM token on the testnets. */
+type Lane = { chain: string; selector: bigint; bnm?: string };
+
+const CLUSTERS: { cluster: SvmCluster; chainSelector: bigint; sourceChainSelector: bigint; chains: Lane[] }[] = [
   {
     cluster: "devnet",
     chainSelector: 16423721717087811551n,
     sourceChainSelector: 16015286601757825753n,
-    lanes16: [
-      { chain: "Arbitrum Sepolia", selector: 3478487238524512106n },
-      { chain: "Base Sepolia", selector: 10344971235874465080n },
-      { chain: "BNB Chain testnet", selector: 13264668187771770619n },
+    chains: [
+      { chain: "Arbitrum Sepolia", selector: 3478487238524512106n, bnm: "0xA8C0c11bf64AF62CDCA6f93D3769B88BdD7cb93D" },
+      { chain: "Base Sepolia", selector: 10344971235874465080n, bnm: "0x88A2d74F47a237a62e7A51cdDa67270CE381555e" },
+      { chain: "BNB Chain testnet", selector: 13264668187771770619n, bnm: "0xbFA2ACd33ED6EEc0ed3Cc06bF1ac38d22b36B9e9" },
     ],
   },
   {
     cluster: "mainnet-beta",
     chainSelector: 124615329519749607n,
     sourceChainSelector: 5009297550715157269n,
-    lanes16: [
+    chains: [
       { chain: "Arbitrum", selector: 4949039107694359620n },
       { chain: "Base", selector: 15971525489660198786n },
       { chain: "BNB Chain", selector: 11344663589394136015n },
     ],
   },
 ];
-/** CCIP-BnM on Arbitrum Sepolia, and the first of its source pools the live pool accepts (read from the live chain config). */
-const ARBITRUM_SEPOLIA_BNM = "0xA8C0c11bf64AF62CDCA6f93D3769B88BdD7cb93D";
-const ARBITRUM_SEPOLIA_BNM_POOL = "0x9af873f951c444d37b27b440ae53ab63ce58e5e5";
+/** The CCIP-BnM pool on Base Sepolia, a source pool the live devnet pool accepts. */
+const BASE_SEPOLIA_BNM_POOL = "0xcf7371f9bab265ecda53ba89dc7a48c10856a6d3";
 /** CCIP-BnM on devnet: a Token-2022 mint (9 decimals) with a live BurnMint pool, and its Sepolia token (18 decimals). */
 const DEVNET_BNM = new PublicKey("3PjyGzj1jGVgHSKS4VR1Hr1memm63PmN8L9rtPDKwzZ6");
 const SEPOLIA_BNM = "0xFd57b4ddBf88a4e07fF4e34C487b99af2Fe82a05";
@@ -52,6 +54,32 @@ const LIVE = {
   router: "Ccip842gzYHhvdDkSyi2YVCoAWPbYJoApMFzSxQroE9C",
 };
 
+type Version = "2.0" | "1.6";
+
+/**
+ * The CCIP versions of a chain's live lanes, read from the raw accounts (independently of `startSvmFork`), so the tests
+ * expect whatever the live programs run. To Solana: 2.0 when the 2.0 OffRamp has the chain enabled and the
+ * CommitteeVerifier has its config, else 1.6 when the 1.6 OffRamp has it enabled. From Solana: 2.0 when the Router has a
+ * 2.0 destination config, else 1.6. `enabled16`: the 1.6 OffRamp has the chain enabled.
+ */
+async function liveLane(connection: Connection, selector: bigint): Promise<{ to?: Version; from?: Version; enabled16: boolean }> {
+  const seed = new anchor.BN(selector.toString()).toArrayLike(Buffer, "le", 8);
+  const at = (seeds: Buffer[], program: string) => PublicKey.findProgramAddressSync(seeds, new PublicKey(program))[0];
+  const [source, verifier, source16, destination, destination16] = await connection.getMultipleAccountsInfo([
+    at([Buffer.from("source_chain_state"), seed], CCIP_PROGRAMS.ccip_offramp),
+    at([Buffer.from("remote_chain"), seed], CCIP_PROGRAMS.committee_verifier),
+    at([Buffer.from("source_chain_state"), seed], CCIP_PROGRAMS_1_6.ccip_offramp),
+    at([Buffer.from("dest_chain_state_v2"), seed], CCIP_PROGRAMS.ccip_router),
+    at([Buffer.from("dest_chain_state"), seed], CCIP_PROGRAMS.ccip_router),
+  ]);
+  // `is_enabled` is byte 18 of the 2.0 `SourceChain` (discriminator, version, bump, selector) and byte 25 of the 1.6 one
+  // (discriminator, version, selector, min_seq_nr).
+  const enabled16 = source16?.data[25] === 1;
+  const to = source && verifier && source.data[18] === 1 ? "2.0" : enabled16 ? "1.6" : undefined;
+  const from = destination ? "2.0" : destination16 ? "1.6" : undefined;
+  return { to, from, enabled16 };
+}
+
 async function timed<T>(step: string, work: () => Promise<T>): Promise<T> {
   const start = performance.now();
   const value = await work();
@@ -59,7 +87,7 @@ async function timed<T>(step: string, work: () => Promise<T>): Promise<T> {
   return value;
 }
 
-for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS) {
+for (const { cluster, chainSelector, sourceChainSelector, chains } of CLUSTERS) {
   describe(`CCIP 2.0 fork of ${cluster}`, () => {
     let svm: SvmFork;
     let receiver: Awaited<ReturnType<typeof exampleReceiver>>;
@@ -247,8 +275,10 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
       });
     });
 
-    describe("CCIP 1.6 lanes", () => {
-      const [firstLane] = lanes16;
+    describe("the other EVM chains, each on the version of its live lane", () => {
+      const lanes = new Map<bigint, Awaited<ReturnType<typeof liveLane>>>();
+      /** The first chain whose lane to Solana runs CCIP 1.6, for the 1.6 OffRamp tests. */
+      let lane16: Lane | undefined;
       let receiver16: Awaited<ReturnType<typeof exampleReceiver>>;
       let counter16: PublicKey;
       let accounts16: PublicKey[];
@@ -257,15 +287,29 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
       const wallet = Keypair.generate();
 
       const readCounter16 = async () => (await svm.connection.getAccountInfo(counter16))!.data.readBigUInt64LE(8);
-      const base16 = () => ({ sourceChainSelector: firstLane.selector, receiverProgram: receiver16.programId, receiverAccounts: accounts16, receiverWritableBitmap: 0b11n });
+      const base16 = () => ({ sourceChainSelector: lane16!.selector, receiverProgram: receiver16.programId, receiverAccounts: accounts16, receiverWritableBitmap: 0b11n });
       const sourceChainState = (selector: bigint) =>
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (offRamp16.account as any).sourceChain.fetch(
           PublicKey.findProgramAddressSync([Buffer.from("source_chain_state"), new anchor.BN(selector.toString()).toArrayLike(Buffer, "le", 8)], offRamp16.programId)[0],
         );
       const nextSequence = async (selector: bigint) => BigInt((await sourceChainState(selector)).state.minSeqNr.toString());
+      /** A 1.6 message from `selector` to the 1.6 receiver, as an OnRamp emits it, with the live next sequence number. */
+      const evmMessage16 = async (selector: bigint, tag: string): Promise<EvmToSvmMessage> => ({
+        messageId: keccak256(Buffer.from(`fork-test-evm-message-16:${cluster}:${tag}`)),
+        sourceChainSelector: selector,
+        sequenceNumber: await nextSequence(selector),
+        nonce: 0n,
+        sender: "0x" + "ab".repeat(20),
+        data: Buffer.from(`from an onRamp: ${tag}`),
+        receiver: receiver16.programId.toBytes(),
+        extraArgs: getBytes(svmExtraArgs({ computeUnits: 300_000, accounts: accounts16, writableBitmap: 0b11n })),
+        tokenAmounts: [],
+      });
 
       before(async () => {
+        for (const { selector } of chains) lanes.set(selector, await liveLane(svm.connection, selector));
+        lane16 = chains.find(({ selector }) => lanes.get(selector)!.to === "1.6");
         receiver16 = await exampleReceiver({ ccipVersion: "1.6" });
         ({ counter: counter16 } = await deployReceiver16(svm, receiver16));
         accounts16 = [PublicKey.findProgramAddressSync([Buffer.from("external_execution_config")], receiver16.programId)[0], counter16, SystemProgram.programId];
@@ -274,19 +318,31 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
         const program = (name: string, id: string) => new Program(convertLegacyIdl(readIdl(bundleDir, name), id) as never, provider);
         offRamp16 = program("ccip_offramp", CCIP_PROGRAMS_1_6.ccip_offramp);
         router16 = program("ccip_router", CCIP_PROGRAMS_1_6.ccip_router);
-        await svm.connection.confirmTransaction(await svm.connection.requestAirdrop(wallet.publicKey, 10 * LAMPORTS_PER_SOL), "confirmed");
+        await svm.connection.confirmTransaction(await svm.connection.requestAirdrop(wallet.publicKey, 20 * LAMPORTS_PER_SOL), "confirmed");
       });
 
-      it("delivers a message from the first 1.6 chain through the live OffRamp: Success, the counter goes up by one", async () => {
-        // No onRampAddress: the message comes from the onRamp the live OffRamp holds for the chain.
-        assert.ok((await sourceChainState(firstLane.selector)).config.onRamp.len > 0);
-        const before = await readCounter16();
-        const result = await timed(`deliver 1.6 ${cluster}`, () => svm.deliver({ ...base16(), data: "hello 1.6" }));
-        assert.equal(result.state, "Success", `${result.error}\n${result.logs.join("\n")}`);
-        assert.equal(await readCounter16(), before + 1n);
+      it("serves every chain in both directions", () => {
+        for (const { chain, selector } of chains) {
+          assert.ok(lanes.get(selector)!.to, `${chain} has a lane to Solana`);
+          assert.ok(lanes.get(selector)!.from, `${chain} has a lane from Solana`);
+        }
       });
 
-      it("a failing 1.6 delivery succeeds on retry", async () => {
+      it("delivers a message from each chain on the version of its lane: Success, the receiver counter goes up by one", async () => {
+        for (const { chain, selector } of chains) {
+          const { to } = lanes.get(selector)!;
+          const on16 = to === "1.6";
+          const read = on16 ? readCounter16 : readCounter;
+          const before = await read();
+          const message = on16 ? base16() : base();
+          const result = await timed(`deliver ${to} ${chain}`, () => svm.deliver({ ...message, sourceChainSelector: selector, data: `from ${chain}` }));
+          assert.equal(result.state, "Success", `${chain}: ${result.error}\n${result.logs.join("\n")}`);
+          assert.equal(await read(), before + 1n, chain);
+        }
+      });
+
+      it("a failing 1.6 delivery succeeds on retry", async (t) => {
+        if (!lane16) return t.skip("no lane to Solana runs CCIP 1.6");
         const before = await readCounter16();
         const failed = await svm.deliver({ ...base16(), data: "retry me 1.6", computeUnits: 1_000 });
         assert.equal(failed.state, "Failure");
@@ -299,52 +355,43 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
         assert.equal((await svm.retry(failed.messageId)).alreadyExecuted, true);
       });
 
-      it("deliverEvmMessage executes a message as an OnRamp emitted it, and retryToSvm knows it", async () => {
-        const messageId = keccak256(Buffer.from(`fork-test-evm-message-16:${cluster}`));
-        const message: EvmToSvmMessage = {
-          messageId,
-          sourceChainSelector: firstLane.selector,
-          sequenceNumber: await nextSequence(firstLane.selector),
-          nonce: 0n,
-          sender: "0x" + "ab".repeat(20),
-          data: Buffer.from("from an onRamp"),
-          receiver: receiver16.programId.toBytes(),
-          extraArgs: getBytes(svmExtraArgs({ computeUnits: 300_000, accounts: accounts16, writableBitmap: 0b11n })),
-          tokenAmounts: [],
-        };
-        const before = await readCounter16();
-        const result = await svm.deliverEvmMessage(message);
-        assert.equal(result.state, "Success", `${result.error}\n${result.logs.join("\n")}`);
-        assert.equal(result.messageId, messageId);
-        assert.equal(await readCounter16(), before + 1n);
+      it("deliverEvmMessage runs a 1.6 message from every chain the live 1.6 OffRamp has enabled, and retryToSvm knows it", async () => {
+        for (const { chain, selector } of chains) {
+          if (!lanes.get(selector)!.enabled16) continue;
+          const message = await evmMessage16(selector, chain);
+          const before = await readCounter16();
+          const result = await svm.deliverEvmMessage(message);
+          assert.equal(result.state, "Success", `${chain}: ${result.error}\n${result.logs.join("\n")}`);
+          assert.equal(result.messageId, message.messageId);
+          assert.equal(await readCounter16(), before + 1n, chain);
 
-        assert.equal((await retryToSvm(svm, messageId)).alreadyExecuted, true);
-        assert.equal((await svm.retry(messageId)).alreadyExecuted, true);
-        assert.equal(await readCounter16(), before + 1n, "nothing ran again");
+          assert.equal((await retryToSvm(svm, message.messageId)).alreadyExecuted, true);
+          assert.equal((await svm.retry(message.messageId)).alreadyExecuted, true);
+          assert.equal(await readCounter16(), before + 1n, "nothing ran again");
+        }
       });
 
-      it("deliverEvmMessage rejects a message that is not out-of-order, and a chain without a 1.6 lane", async () => {
-        const message = { messageId: "0x" + "11".repeat(32), sourceChainSelector: firstLane.selector, sequenceNumber: 1n, nonce: 5n, sender: "0x" + "22".repeat(20), data: new Uint8Array(), receiver: new Uint8Array(32), extraArgs: getBytes(svmExtraArgs({ computeUnits: 0, accounts: [], writableBitmap: 0n })), tokenAmounts: [] };
+      it("deliverEvmMessage rejects a message that is not out-of-order, and a chain without a lane", async (t) => {
+        if (!lane16) return t.skip("no lane to Solana runs CCIP 1.6");
+        const message = { messageId: "0x" + "11".repeat(32), sourceChainSelector: lane16.selector, sequenceNumber: 1n, nonce: 5n, sender: "0x" + "22".repeat(20), data: new Uint8Array(), receiver: new Uint8Array(32), extraArgs: getBytes(svmExtraArgs({ computeUnits: 0, accounts: [], writableBitmap: 0n })), tokenAmounts: [] };
         await assert.rejects(svm.deliverEvmMessage(message), /nonce is 5/);
-        await assert.rejects(svm.deliverEvmMessage({ ...message, nonce: 0n, sourceChainSelector: sourceChainSelector }), /CCIP 2.0 lane.*deliverEncoded/);
+        await assert.rejects(svm.deliverEvmMessage({ ...message, nonce: 0n, sourceChainSelector: 1n }), new RegExp(`chain selector 1 has no lane to the ${cluster} fork`));
       });
 
-      it("delivers BnM through deliverEvmMessage with the live pool", async (t) => {
-        if (cluster !== "devnet") return t.skip("CCIP-BnM exists on devnet only");
+      it("delivers BnM from Base Sepolia through deliverEvmMessage with the live pool", async (t) => {
+        const baseSepolia = chains.find(({ chain }) => chain === "Base Sepolia");
+        if (!baseSepolia) return t.skip("CCIP-BnM exists on devnet only");
+        if (!lanes.get(baseSepolia.selector)!.enabled16) return t.skip("the live 1.6 OffRamp does not have Base Sepolia enabled");
         const tokenReceiver = Keypair.generate().publicKey;
         await svm.createTokenAccount(DEVNET_BNM, tokenReceiver);
         const message: EvmToSvmMessage = {
-          messageId: keccak256(Buffer.from("fork-test-evm-token-message-16")),
-          sourceChainSelector: firstLane.selector,
-          sequenceNumber: await nextSequence(firstLane.selector),
-          nonce: 0n,
-          sender: "0x" + "cd".repeat(20),
+          ...(await evmMessage16(baseSepolia.selector, "bnm")),
           data: new Uint8Array(),
           receiver: new Uint8Array(32),
           extraArgs: getBytes(svmExtraArgs({ computeUnits: 0, accounts: [], writableBitmap: 0n, tokenReceiver })),
           tokenAmounts: [
             {
-              sourcePoolAddress: ARBITRUM_SEPOLIA_BNM_POOL,
+              sourcePoolAddress: BASE_SEPOLIA_BNM_POOL,
               destTokenAddress: DEVNET_BNM.toBytes(),
               // abi.encode(uint8 decimals) of the 18-decimal EVM token, and abi.encode(uint32 destGasAmount).
               extraData: Buffer.concat([Buffer.alloc(31), Buffer.from([18])]),
@@ -358,66 +405,80 @@ for (const { cluster, chainSelector, sourceChainSelector, lanes16 } of CLUSTERS)
         assert.equal(await svm.tokenBalance(DEVNET_BNM, tokenReceiver), 10n ** 9n, "1 BnM, in the Solana mint's 9 decimals");
       });
 
-      for (const { chain, selector } of lanes16) {
-        it(`sends to ${chain} through the live Router: out-of-order, the live next sequence number, the fee in SOL`, async () => {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          const state = await (router16.account as any).destChain.fetch(
-            PublicKey.findProgramAddressSync([Buffer.from("dest_chain_state"), new anchor.BN(selector.toString()).toArrayLike(Buffer, "le", 8)], router16.programId)[0],
-          );
+      for (const { chain, selector } of chains) {
+        it(`sends to ${chain} through the live Router, on the version of its lane, with the fee in SOL`, async () => {
+          const { from } = lanes.get(selector)!;
+          // On 1.6 the Router's destination state gives the next sequence number.
+          const state16 =
+            from === "1.6"
+              ? // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                await (router16.account as any).destChain.fetch(
+                  PublicKey.findProgramAddressSync([Buffer.from("dest_chain_state"), new anchor.BN(selector.toString()).toArrayLike(Buffer, "le", 8)], router16.programId)[0],
+                )
+              : undefined;
           const balance = await svm.connection.getBalance(wallet.publicKey);
-          const sent = await timed(`send 1.6 ${chain}`, () =>
+          const sent = await timed(`send ${from} ${chain}`, () =>
             svm.send({ sender: wallet, destChainSelector: selector, receiver: EVM_RECEIVER, data: Buffer.from(`to ${chain}`), gasLimit: 250_000n }),
           );
           assert.ok((await svm.connection.getBalance(wallet.publicKey)) < balance, "the fee is paid in SOL");
-          assert.equal(sent.ccipVersion, "1.6");
-          assert.equal(sent.sequenceNumber, BigInt(state.state.sequenceNumber.toString()) + 1n);
+          assert.equal(sent.ccipVersion, from);
           assert.equal(sent.nonce, 0n);
           assert.equal(sent.sourceChainSelector, chainSelector);
           assert.equal(sent.destChainSelector, selector);
           assert.equal(sent.receiver, EVM_RECEIVER);
           assert.equal(sent.gasLimit, 250_000n);
           assert.equal(Buffer.from(sent.data).toString(), `to ${chain}`);
+          if (state16) assert.equal(sent.sequenceNumber, BigInt(state16.state.sequenceNumber.toString()) + 1n);
+          else assert.equal(decodeMessage(sent.encodedMessage!).destChainSelector, selector);
           assert.ok((await svm.sentMessages()).some((message) => message.messageId === sent.messageId));
         });
       }
 
-      it("sendInstruction follows destChainSelector to a 1.6 lane", async () => {
-        const instruction = await svm.sendInstruction({ sender: wallet.publicKey, destChainSelector: firstLane.selector, receiver: EVM_RECEIVER, data: Buffer.from("signed 1.6") });
-        const signature = await sendWithLookupTable(svm, [ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }), instruction], [wallet]);
-        const [sent] = await svm.sentMessages({ signature });
-        assert.equal(sent.ccipVersion, "1.6");
-        assert.equal(sent.destChainSelector, firstLane.selector);
-        assert.equal(sent.nonce, 0n);
-        assert.equal(Buffer.from(sent.data).toString(), "signed 1.6");
+      it("sendInstruction follows destChainSelector to each chain's lane", async () => {
+        for (const { chain, selector } of chains) {
+          const instruction = await svm.sendInstruction({ sender: wallet.publicKey, destChainSelector: selector, receiver: EVM_RECEIVER, data: Buffer.from(`signed ${chain}`) });
+          const signature = await sendWithLookupTable(svm, [ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 }), instruction], [wallet]);
+          const [sent] = await svm.sentMessages({ signature });
+          assert.equal(sent.ccipVersion, lanes.get(selector)!.from, chain);
+          assert.equal(sent.destChainSelector, selector);
+          assert.equal(sent.nonce, 0n);
+          assert.equal(Buffer.from(sent.data).toString(), `signed ${chain}`);
+        }
       });
 
-      it("sends CCIP-BnM to Arbitrum Sepolia: the live pool burns it", async (t) => {
-        if (cluster !== "devnet") return t.skip("CCIP-BnM exists on devnet only");
-        const amount = 10n ** 9n;
-        await svm.mintTokens(DEVNET_BNM, wallet.publicKey, amount);
-        const supply = BigInt((await svm.connection.getTokenSupply(DEVNET_BNM)).value.amount);
-        const sent = await svm.send({ sender: wallet, destChainSelector: firstLane.selector, receiver: EVM_RECEIVER, token: { mint: DEVNET_BNM, amount } });
-        assert.equal(await svm.tokenBalance(DEVNET_BNM, wallet.publicKey), 0n);
-        assert.equal(BigInt((await svm.connection.getTokenSupply(DEVNET_BNM)).value.amount), supply - amount, "burned");
-        assert.equal(sent.token?.mint.toBase58(), DEVNET_BNM.toBase58());
-        assert.equal(sent.token?.destToken, getAddress(ARBITRUM_SEPOLIA_BNM));
-        assert.equal(sent.token?.amount, amount);
-        assert.equal(sent.nonce, 0n);
-      });
+      for (const { chain, selector, bnm } of chains) {
+        it(bnm ? `sends CCIP-BnM to ${chain}: the live pool burns it` : `has no CCIP-BnM to send to ${chain}`, async (t) => {
+          if (!bnm) return t.skip("CCIP-BnM exists on devnet only");
+          const amount = 10n ** 9n;
+          await svm.mintTokens(DEVNET_BNM, wallet.publicKey, amount);
+          const supply = BigInt((await svm.connection.getTokenSupply(DEVNET_BNM)).value.amount);
+          const sent = await svm.send({ sender: wallet, destChainSelector: selector, receiver: EVM_RECEIVER, token: { mint: DEVNET_BNM, amount } });
+          assert.equal(sent.ccipVersion, lanes.get(selector)!.from);
+          assert.equal(await svm.tokenBalance(DEVNET_BNM, wallet.publicKey), 0n);
+          assert.equal(BigInt((await svm.connection.getTokenSupply(DEVNET_BNM)).value.amount), supply - amount, "burned");
+          assert.equal(sent.token?.mint.toBase58(), DEVNET_BNM.toBase58());
+          assert.equal(sent.token?.destToken, getAddress(bnm));
+          assert.equal(sent.token?.amount, amount);
+          assert.equal(sent.nonce, 0n);
+        });
+      }
 
-      it("keeps the 2.0 lane: deliver and send without a selector still go to the 2.0 chain", async () => {
+      it("keeps the default chain: deliver and send without a selector still go to it", async () => {
         const before = await readCounter();
-        const delivered = await svm.deliver({ ...base(), data: "still 2.0" });
+        const delivered = await svm.deliver({ ...base(), data: "default chain" });
         assert.equal(delivered.state, "Success", `${delivered.error}\n${delivered.logs.join("\n")}`);
         assert.equal(await readCounter(), before + 1n);
-        const sent = await svm.send({ sender: wallet, receiver: EVM_RECEIVER, data: Buffer.from("still 2.0") });
+        const sent = await svm.send({ sender: wallet, receiver: EVM_RECEIVER, data: Buffer.from("default chain") });
         assert.equal(sent.ccipVersion, "2.0");
         assert.equal(sent.destChainSelector, sourceChainSelector);
       });
 
-      it("throws for a chain that is not one of the fork's lanes, and lists the supported ones", async () => {
-        await assert.rejects(svm.deliver({ ...base16(), sourceChainSelector: 1n }), new RegExp(`chain selector 1 has no lane.*${lanes16[1].selector}`));
-        await assert.rejects(svm.send({ sender: wallet, destChainSelector: 1n, receiver: EVM_RECEIVER }), /chain selector 1 has no lane/);
+      it("throws for a chain that is not one of the fork's lanes, and lists the supported ones with their versions", async () => {
+        await assert.rejects(
+          svm.deliver({ ...base(), sourceChainSelector: 1n }),
+          new RegExp(`chain selector 1 has no lane to the ${cluster} fork; supported chains: .*\\(${sourceChainSelector}, CCIP 2\\.0\\)`),
+        );
+        await assert.rejects(svm.send({ sender: wallet, destChainSelector: 1n, receiver: EVM_RECEIVER }), new RegExp(`chain selector 1 has no lane from the ${cluster} fork`));
       });
     });
   });

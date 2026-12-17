@@ -6,11 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.3-beta] - 16 December 2026
+## [0.3.3-beta] - 17 December 2026
 
-Solana programs that send through CCIP by CPI. Published under the `beta` npm tag:
-`npm install @chainlink/local@0.3.3-beta`, or `forge install smartcontractkit/chainlink-local@v0.3.3-beta`. No breaking
-API changes since `0.3.2-beta`; one error message changes (see Changed).
+Solana programs that send through CCIP by CPI, and fork mode that follows each lane's live CCIP version. Published under
+the `beta` npm tag: `npm install @chainlink/local@0.3.3-beta`, or
+`forge install smartcontractkit/chainlink-local@v0.3.3-beta`. No breaking API changes since `0.3.2-beta`; some error
+messages change (see Changed).
 
 ### Dependencies
 
@@ -34,6 +35,13 @@ API changes since `0.3.2-beta`; one error message changes (see Changed).
   of earlier in account resolution with `AccountNotFound`: account resolution simulates with the runtime's payer and
   resolves for the sender. A failed SOL transfer is now named in the error on both lanes:
   `…: Transfer: insufficient lamports <have>, need <need>; fund the sender with SOL`.
+- Fork mode reads each lane's CCIP version from the live chains instead of a version fixed per EVM chain, so it follows
+  a lane that moves to another CCIP version. `readSvmSends` and `routeForkToSvm` read a CCIP 2.0 or 1.6
+  `CCIPMessageSent`, whichever the live OnRamp emitted. `routeForkFromSvm` runs each message on the live OffRamp of the
+  message's own version (one version per call). `startSvmFork` reads, per chain and direction, the version the live
+  Solana programs run, and installs the local committee for every CCIP 2.0 source chain. `svm.deliverEvmMessage` takes
+  a message from any chain the live 1.6 OffRamp has enabled. An unknown chain selector's error lists the supported
+  chains with the version of each lane. `SVM_FORK_LANES[chainId].ccipVersion` is now for reference only.
 
 ## [0.3.2-beta] - 14 December 2026
 

@@ -66,9 +66,9 @@ export interface SvmSendOptions {
   /** One token, linked with `linkToken`, taken from the sender's associated token account. `amount` in mint decimals. */
   token?: { mint: PublicKey; amount: bigint };
   /**
-   * Fork mode only: the EVM chain to send to, on a CCIP 1.6 lane (Arbitrum Sepolia, Base Sepolia or BNB Chain testnet on
-   * devnet; Arbitrum, Base or BNB Chain on mainnet-beta). Default: the cluster's CCIP 2.0 chain (Ethereum Sepolia on
-   * devnet, Ethereum on mainnet-beta). Not used by `startSvmLocal`.
+   * Fork mode only: the EVM chain to send to (Ethereum Sepolia, Arbitrum Sepolia, Base Sepolia or BNB Chain testnet on
+   * devnet; Ethereum, Arbitrum, Base or BNB Chain on mainnet-beta), on the CCIP version its live lane runs. Default:
+   * Ethereum Sepolia on devnet, Ethereum on mainnet-beta. Not used by `startSvmLocal`.
    */
   destChainSelector?: bigint;
 }

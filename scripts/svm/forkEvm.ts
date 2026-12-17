@@ -1,7 +1,8 @@
 // Fork mode, EVM side: on a Hardhat 3 fork of a chain with a live Solana lane (`SVM_FORK_LANES`), `readSvmSends()` reads
 // the real messages a transaction sent to Solana from the live OnRamp, `routeForkToSvm()` delivers them to a Solana
 // fork, and `routeForkFromSvm()` executes a message coming from Solana on the live OffRamp. The lanes run CCIP 2.0 or
-// CCIP 1.6. Only the Router addresses are registered here; OnRamp and OffRamp are resolved on-chain.
+// CCIP 1.6. Only the Router addresses are registered here; OnRamp and OffRamp, and so the CCIP version, are resolved
+// on-chain.
 
 import {
   Interface,
@@ -32,7 +33,10 @@ import type { SvmSentMessage } from "./send.ts";
 /** A live lane between an EVM chain and a Solana cluster, on CCIP 2.0 or CCIP 1.6. */
 export interface SvmForkLane {
   chainId: number;
-  /** The CCIP version of the lane's live OnRamp and OffRamp. */
+  /**
+   * The CCIP version the lane ran when it was registered here, for reference. The fork functions do not use it:
+   * they take the version of each message and of the live OnRamp and OffRamp, so they follow a lane to another version.
+   */
   ccipVersion: "2.0" | "1.6";
   /** The live CCIP Router of the EVM chain. */
   router: string;
@@ -48,8 +52,8 @@ const DEVNET_SELECTOR = 16423721717087811551n;
 const MAINNET_BETA_SELECTOR = 124615329519749607n;
 
 /**
- * Live lanes by EVM chain id. CCIP 2.0: Ethereum Sepolia <-> Solana devnet, Ethereum mainnet <-> Solana mainnet-beta.
- * CCIP 1.6: Arbitrum Sepolia, Base Sepolia and BNB Chain testnet <-> devnet; Arbitrum, Base and BNB Chain <-> mainnet-beta.
+ * Live lanes by EVM chain id: Ethereum Sepolia, Arbitrum Sepolia, Base Sepolia and BNB Chain testnet <-> Solana devnet;
+ * Ethereum, Arbitrum, Base and BNB Chain <-> Solana mainnet-beta.
  */
 export const SVM_FORK_LANES: Readonly<Record<number, SvmForkLane>> = {
   11155111: {
@@ -216,71 +220,78 @@ export interface SvmSend20 {
   onRamp: string;
 }
 
-/** A message sent to Solana: CCIP 2.0 (`encodedMessage`) or CCIP 1.6 (`message`), by the lane of the chain. */
+/** A message sent to Solana: CCIP 2.0 (`encodedMessage`) or CCIP 1.6 (`message`), as the OnRamp that sent it. */
 export type SvmSend = SvmSend20 | SvmSend16;
 
 /**
- * Finds the messages the transaction of `receipt` sent to Solana, in log order, for the CCIP version of the chain's lane.
- * Each event must come from the live OnRamp the Router has for its destination (`Router.getOnRamp`); on CCIP 2.0
- * `keccak256(encodedMessage)` must also equal the message id. Otherwise this throws. Returns `[]` when the transaction
- * sent none.
+ * Finds the messages the transaction of `receipt` sent to Solana, in log order: a CCIP 2.0 or a CCIP 1.6
+ * `CCIPMessageSent`, whichever the live OnRamp emitted. Each event must come from the live OnRamp the Router has for
+ * its destination (`Router.getOnRamp`); on CCIP 2.0 `keccak256(encodedMessage)` must also equal the message id.
+ * Otherwise this throws. Returns `[]` when the transaction sent none.
  */
 export async function readSvmSends(receipt: EvmReceiptLike, options: { provider: Provider }): Promise<SvmSend[]> {
   const { provider } = options;
   const lane = await svmForkLane(provider);
   const sends: SvmSend[] = [];
-  if (lane.ccipVersion === "1.6") return readSvmSends16(receipt, provider, lane);
+  let live: string | undefined;
   for (const log of receipt.logs) {
-    if (log.topics[0] !== CCIP_MESSAGE_SENT_TOPIC) continue;
-    const event = ONRAMP_2_0.parseLog({ topics: [...log.topics], data: log.data });
-    if (!event || event.args.destChainSelector !== lane.solanaChainSelector) continue;
-    const onRamp = await liveOnRamp(provider, lane);
-    if (getAddress(log.address) !== onRamp) {
-      throw new Error(`readSvmSends: CCIPMessageSent came from ${log.address}, not the live OnRamp ${onRamp} of the Router`);
-    }
-    const encodedMessage = getBytes(event.args.encodedMessage as string);
-    const messageId = event.args.messageId as string;
-    if (keccak256(encodedMessage) !== messageId) {
-      throw new Error(`readSvmSends: keccak256(encodedMessage) does not match messageId ${messageId}`);
-    }
-    sends.push({ ccipVersion: "2.0", messageId, destChainSelector: lane.solanaChainSelector, encodedMessage, onRamp });
+    const parse = log.topics[0] === CCIP_MESSAGE_SENT_TOPIC ? parseSend20 : log.topics[0] === CCIP_MESSAGE_SENT_TOPIC_1_6 ? parseSend16 : undefined;
+    const send = await parse?.(log, lane, async () => {
+      live ??= await liveOnRamp(provider, lane);
+      if (getAddress(log.address) !== live) {
+        throw new Error(`readSvmSends: CCIPMessageSent came from ${log.address}, not the live OnRamp ${live} of the Router`);
+      }
+      return live;
+    });
+    if (send) sends.push(send);
   }
   return sends;
 }
 
-async function readSvmSends16(receipt: EvmReceiptLike, provider: Provider, lane: SvmForkLane): Promise<SvmSend[]> {
-  const sends: SvmSend[] = [];
-  for (const log of receipt.logs) {
-    if (log.topics[0] !== CCIP_MESSAGE_SENT_TOPIC_1_6) continue;
-    const event = ONRAMP_1_6.parseLog({ topics: [...log.topics], data: log.data });
-    if (!event || event.args.destChainSelector !== lane.solanaChainSelector) continue;
-    const onRamp = await liveOnRamp(provider, lane);
-    if (getAddress(log.address) !== onRamp) {
-      throw new Error(`readSvmSends: CCIPMessageSent came from ${log.address}, not the live OnRamp ${onRamp} of the Router`);
-    }
-    const m = event.args.message;
-    const receiver = getBytes(m.receiver as string);
-    if (receiver.length !== 32) throw new Error(`readSvmSends: the receiver of message ${m.header.messageId} is ${receiver.length} bytes, not a 32-byte Solana address`);
-    const message: EvmToSvmMessage = {
-      messageId: m.header.messageId as string,
-      sourceChainSelector: m.header.sourceChainSelector as bigint,
-      sequenceNumber: m.header.sequenceNumber as bigint,
-      nonce: m.header.nonce as bigint,
-      sender: getAddress(m.sender as string),
-      data: getBytes(m.data as string),
-      receiver,
-      extraArgs: getBytes(m.extraArgs as string),
-      tokenAmounts: (m.tokenAmounts as { sourcePoolAddress: string; destTokenAddress: string; extraData: string; amount: bigint; destExecData: string }[]).map((token) => ({
-        sourcePoolAddress: getAddress(token.sourcePoolAddress),
-        destTokenAddress: getBytes(token.destTokenAddress),
-        extraData: getBytes(token.extraData),
-        amount: token.amount,
-        destExecData: getBytes(token.destExecData),
-      })),
-    };
-    sends.push({ ccipVersion: "1.6", messageId: message.messageId, destChainSelector: lane.solanaChainSelector, message, onRamp });
+type EvmLog = EvmReceiptLike["logs"][number];
+
+/**
+ * A CCIP 2.0 `CCIPMessageSent` to the lane's Solana cluster, or undefined for another destination. `onRamp` checks the
+ * emitter is the live OnRamp, before the message is.
+ */
+async function parseSend20(log: EvmLog, lane: SvmForkLane, onRamp: () => Promise<string>): Promise<SvmSend20 | undefined> {
+  const event = ONRAMP_2_0.parseLog({ topics: [...log.topics], data: log.data });
+  if (!event || event.args.destChainSelector !== lane.solanaChainSelector) return undefined;
+  const emitter = await onRamp();
+  const encodedMessage = getBytes(event.args.encodedMessage as string);
+  const messageId = event.args.messageId as string;
+  if (keccak256(encodedMessage) !== messageId) {
+    throw new Error(`readSvmSends: keccak256(encodedMessage) does not match messageId ${messageId}`);
   }
-  return sends;
+  return { ccipVersion: "2.0", messageId, destChainSelector: lane.solanaChainSelector, encodedMessage, onRamp: emitter };
+}
+
+/** A CCIP 1.6 `CCIPMessageSent` to the lane's Solana cluster, or undefined for another destination. As `parseSend20`. */
+async function parseSend16(log: EvmLog, lane: SvmForkLane, onRamp: () => Promise<string>): Promise<SvmSend16 | undefined> {
+  const event = ONRAMP_1_6.parseLog({ topics: [...log.topics], data: log.data });
+  if (!event || event.args.destChainSelector !== lane.solanaChainSelector) return undefined;
+  const emitter = await onRamp();
+  const m = event.args.message;
+  const receiver = getBytes(m.receiver as string);
+  if (receiver.length !== 32) throw new Error(`readSvmSends: the receiver of message ${m.header.messageId} is ${receiver.length} bytes, not a 32-byte Solana address`);
+  const message: EvmToSvmMessage = {
+    messageId: m.header.messageId as string,
+    sourceChainSelector: m.header.sourceChainSelector as bigint,
+    sequenceNumber: m.header.sequenceNumber as bigint,
+    nonce: m.header.nonce as bigint,
+    sender: getAddress(m.sender as string),
+    data: getBytes(m.data as string),
+    receiver,
+    extraArgs: getBytes(m.extraArgs as string),
+    tokenAmounts: (m.tokenAmounts as { sourcePoolAddress: string; destTokenAddress: string; extraData: string; amount: bigint; destExecData: string }[]).map((token) => ({
+      sourcePoolAddress: getAddress(token.sourcePoolAddress),
+      destTokenAddress: getBytes(token.destTokenAddress),
+      extraData: getBytes(token.extraData),
+      amount: token.amount,
+      destExecData: getBytes(token.destExecData),
+    })),
+  };
+  return { ccipVersion: "1.6", messageId: message.messageId, destChainSelector: lane.solanaChainSelector, message, onRamp: emitter };
 }
 
 /**
@@ -324,17 +335,17 @@ async function liveOnRamp(provider: Provider, lane: SvmForkLane): Promise<string
   return getAddress(ROUTER.decodeFunctionResult("getOnRamp", raw)[0] as string);
 }
 
-/** The live OffRamp of the lane's CCIP version (2.x or 1.6) the Router has for messages from Solana. */
-async function liveOffRamp(provider: Provider, lane: SvmForkLane): Promise<string> {
+/** The live OffRamp of CCIP `version` (2.x or 1.6) the Router has for messages from Solana. */
+async function liveOffRamp(provider: Provider, lane: SvmForkLane, version: "2.0" | "1.6"): Promise<string> {
   const raw = await provider.call({ to: lane.router, data: ROUTER.encodeFunctionData("getOffRamps") });
   const offRamps = ROUTER.decodeFunctionResult("getOffRamps", raw)[0] as { sourceChainSelector: bigint; offRamp: string }[];
   for (const { sourceChainSelector, offRamp } of offRamps) {
     if (sourceChainSelector !== lane.solanaChainSelector) continue;
-    const version = await provider.call({ to: offRamp, data: OFFRAMP.encodeFunctionData("typeAndVersion") });
-    const prefix = lane.ccipVersion === "1.6" ? "OffRamp 1.6" : "OffRamp 2.";
-    if ((OFFRAMP.decodeFunctionResult("typeAndVersion", version)[0] as string).startsWith(prefix)) return getAddress(offRamp);
+    const typeAndVersion = await provider.call({ to: offRamp, data: OFFRAMP.encodeFunctionData("typeAndVersion") });
+    const prefix = version === "1.6" ? "OffRamp 1.6" : "OffRamp 2.";
+    if ((OFFRAMP.decodeFunctionResult("typeAndVersion", typeAndVersion)[0] as string).startsWith(prefix)) return getAddress(offRamp);
   }
-  throw new Error(`No CCIP ${lane.ccipVersion === "1.6" ? "1.6" : "2.x"} OffRamp for source chain selector ${lane.solanaChainSelector} on Router ${lane.router}`);
+  throw new Error(`No CCIP ${version === "1.6" ? "1.6" : "2.x"} OffRamp for source chain selector ${lane.solanaChainSelector} on Router ${lane.router}`);
 }
 
 /** The parts of a Hardhat 3 network connection (with `@nomicfoundation/hardhat-ethers`) this module uses. */
@@ -487,13 +498,14 @@ async function takeOverCcvs(connection: EvmForkConnection, ccvs: string[]): Prom
 
 /**
  * Fork mode, Solana -> EVM: executes messages sent from Solana on the live OffRamp of a Hardhat 3 fork of a chain of
- * `SVM_FORK_LANES`, as `CCIPLocalSimulatorFork` does for EVM lanes. The text below describes CCIP 2.0 lanes. On a CCIP 1.6
- * lane the live 1.6 OffRamp commits each message as a Merkle root of its own, signed by local OCR3 signers it is given,
- * and executes it; a failed one is retried with `manuallyExecute`.
+ * `SVM_FORK_LANES`, as `CCIPLocalSimulatorFork` does for EVM lanes, on the live OffRamp of the messages' CCIP version
+ * (`ccipVersion`; one version per call). The text below describes CCIP 2.0. A CCIP 1.6 message runs on the live 1.6
+ * OffRamp, which commits it as a Merkle root of its own, signed by local OCR3 signers it is given, and executes it; a
+ * failed one is retried with `manuallyExecute`.
  *
  * - `connection`: the `network.connect()` result of the fork, with `hardhat-ethers`; its first signer sends the transactions.
  * - `messages`: one message, or an array, as `svm.send` returns it (`SvmSentMessage`). On CCIP 2.0 its `encodedMessage`
- *   runs; on CCIP 1.6 it must have `ccipVersion: "1.6"`.
+ *   runs.
  *
  * The live OffRamp runs: the source chain, the onRamp, the OffRamp address and destination chain in the message, the
  * RMN curse, the execution state, the gas limit override, the token pool and the Router call to the receiver. The one
@@ -523,8 +535,16 @@ export async function routeForkFromSvm(
 
   const { provider } = connection.ethers;
   const lane = await svmForkLane(provider);
-  if (lane.ccipVersion === "1.6") return routeForkFromSvm16(connection, lane, list, gasLimitOverride);
-  const offRampAddress = await liveOffRamp(provider, lane);
+  // The version is the message's: a chain can run the 1.6 and the 2.0 OffRamp for Solana side by side.
+  const first16 = list.findIndex((message) => message.ccipVersion === "1.6");
+  if (first16 >= 0) {
+    const other = list.findIndex((message) => message.ccipVersion !== "1.6");
+    if (other >= 0) {
+      throw new Error(`routeForkFromSvm: message ${first16} is CCIP 1.6 and message ${other} is not; route the messages of each CCIP version in their own call`);
+    }
+    return routeForkFromSvm16(connection, lane, list, gasLimitOverride);
+  }
+  const offRampAddress = await liveOffRamp(provider, lane, "2.0");
   const configRaw = await provider.call({ to: offRampAddress, data: OFFRAMP.encodeFunctionData("getSourceChainConfig", [lane.solanaChainSelector]) });
   const config = OFFRAMP.decodeFunctionResult("getSourceChainConfig", configRaw)[0] as { isEnabled: boolean; onRamps: string[] };
   if (!config.isEnabled) throw new Error(`routeForkFromSvm: the OffRamp ${offRampAddress} has Solana ${lane.cluster} disabled`);
@@ -727,7 +747,7 @@ async function routeForkFromSvm16(
   gasLimitOverride: bigint,
 ): Promise<RouteFromSvmResult[]> {
   const { provider } = connection.ethers;
-  const offRampAddress = await liveOffRamp(provider, lane);
+  const offRampAddress = await liveOffRamp(provider, lane, "1.6");
   const call = async (name: string, args: unknown[] = []) =>
     OFFRAMP_1_6.decodeFunctionResult(name, await provider.call({ to: offRampAddress, data: OFFRAMP_1_6.encodeFunctionData(name, args) }));
   // EDR refuses an eth_call on a fresh fork until a block is mined on top of the fork block.
