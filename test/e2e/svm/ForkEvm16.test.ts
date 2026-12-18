@@ -1,7 +1,8 @@
-// Fork mode, EVM side, CCIP 1.6 lanes: on Hardhat 3 forks of Arbitrum Sepolia, Base Sepolia, BNB Chain testnet (-> Solana
-// devnet) and Arbitrum, Base, BNB Chain (-> mainnet-beta), a real `ccipSend` to Solana is read back from the live OnRamp
-// (`readSvmSends`), and messages from Solana run through the live OffRamp (`routeForkFromSvm`): commit, then execute.
-// Run with `npm run test:svm-fork-evm`. Each lane is skipped when its RPC variable is not set.
+// Fork mode, EVM side, CCIP 1.6: on Hardhat 3 forks of Arbitrum Sepolia, Base Sepolia, BNB Chain testnet (-> Solana
+// devnet) and Arbitrum, Base, BNB Chain (-> mainnet-beta), a real `ccipSend` to Solana is read back from a live 1.6
+// OnRamp (`readSvmSends`; where the live OnRamp is not 1.6 this is skipped, see ForkEvm.test.ts), and 1.6 messages from
+// Solana run through the live 1.6 OffRamp (`routeForkFromSvm`): commit, then execute. Run with
+// `npm run test:svm-fork-evm`. Each lane is skipped when its RPC variable is not set.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { AbiCoder, Contract, ContractFactory, ZeroAddress, getAddress, getBytes, hexlify, keccak256, toUtf8Bytes, toUtf8String } from "ethers";
@@ -19,6 +20,17 @@ const LANES = [
   { networkName: "baseMainnetFork", rpcVariable: "BASE_MAINNET_RPC_URL", chainId: 8453 },
   { networkName: "bnbMainnetFork", rpcVariable: "BNB_MAINNET_RPC_URL", chainId: 56 },
 ] as const;
+
+/** Whether the live OnRamp the chain's Router has for Solana is CCIP 1.6. */
+async function sends16(connection: Connection, lane: (typeof SVM_FORK_LANES)[number]): Promise<boolean> {
+  const { provider } = connection.ethers;
+  // EDR refuses an eth_call on a fresh fork of some chains until a block is mined on top of the fork block.
+  await connection.provider.request({ method: "evm_mine", params: [] });
+  const onRamp = await new Contract(lane.router, ["function getOnRamp(uint64) view returns (address)"], provider).getOnRamp(lane.solanaChainSelector);
+  const version: string = await new Contract(onRamp, ["function typeAndVersion() view returns (string)"], provider).typeAndVersion();
+  return version.startsWith("OnRamp 1.6");
+}
+const NOT_16 = "the live OnRamp to Solana is not CCIP 1.6";
 
 /** Hides the RPC URLs in an error message: Hardhat and ethers errors can carry them. */
 function redact(error: unknown): Error {
@@ -97,13 +109,13 @@ for (const fork of LANES) {
   const lane = SVM_FORK_LANES[fork.chainId];
   const skip = process.env[fork.rpcVariable] ? false : `${fork.rpcVariable} is not set`;
   describe(`fork EVM side, CCIP 1.6: ${fork.networkName}`, { skip }, () => {
-    it("is a registered 1.6 lane", () => {
-      assert.equal(lane.ccipVersion, "1.6");
+    it("is a registered lane", () => {
       assert.equal(lane.chainId, fork.chainId);
     });
 
-    it("reads a real send to Solana from the live OnRamp", async () => {
+    it("reads a real send to Solana from the live OnRamp", async (t) => {
       const connection = await connectFork(fork);
+      if (!(await sends16(connection, lane))) return t.skip(NOT_16);
       const { ethers } = connection;
       const [signer] = await ethers.getSigners();
       const sender = await ethers.deployContract("SvmMessageSender", [lane.router, ZeroAddress]);
@@ -148,8 +160,9 @@ for (const fork of LANES) {
 
     if (lane.ccipBnM) {
       const { evmToken, solanaMint } = lane.ccipBnM;
-      it("reads a real token send to Solana: amount and destination mint", async () => {
+      it("reads a real token send to Solana: amount and destination mint", async (t) => {
         const connection = await connectFork(fork);
+        if (!(await sends16(connection, lane))) return t.skip(NOT_16);
         const { ethers } = connection;
         const [signer] = await ethers.getSigners();
         const sender = await ethers.deployContract("SvmMessageSender", [lane.router, ZeroAddress]);
@@ -265,7 +278,7 @@ for (const fork of LANES) {
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { sequenceNumber: peekSequence() + 5n })]), /expects \d+ next.*InvalidInterval/);
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { sender: new Uint8Array(20) })]), /20-byte sender/);
       await assert.rejects(routeForkFromSvm(connection, [good, build(to, { nonce: 1n })]), /nonce 1/);
-      await assert.rejects(routeForkFromSvm(connection, [good, {} as SvmSentMessage]), /not a CCIP 1.6 message/);
+      await assert.rejects(routeForkFromSvm(connection, [good, {} as SvmSentMessage]), /message 0 is CCIP 1.6 and message 1 is not/);
       assert.equal(await receiver.messageCount(), 0n, "no message ran");
     });
 

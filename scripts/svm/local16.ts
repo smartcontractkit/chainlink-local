@@ -38,7 +38,7 @@ import { SvmRuntime } from "./runtime.ts";
 import { decodeSvmExtraArgs } from "./extraArgs.ts";
 import { ForkTokens16 } from "./forkTokens.ts";
 import { Sender16 } from "./send16.ts";
-import type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
+import type { SentMessagesOptions, SvmSendInstructionOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 import type { DeliverOptions, DeliverResult, RetryOptions, RetryResult, SvmLocal } from "./local.ts";
 import { TokenSupport, encodeDecimals, type BurnMintToken, type LinkTokenOptions, type ResolvedToken, type TokenOps } from "./tokens.ts";
 import {
@@ -194,6 +194,10 @@ export class Local16 implements SvmLocal {
 
   send(options: SvmSendOptions): Promise<SvmSentMessage> {
     return this.sender.send(options);
+  }
+
+  sendInstruction(options: SvmSendInstructionOptions): Promise<TransactionInstruction> {
+    return this.sender.sendInstruction(options);
   }
 
   sentMessages(options?: SentMessagesOptions): Promise<SvmSentMessage[]> {

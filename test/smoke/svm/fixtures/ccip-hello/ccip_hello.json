@@ -1,0 +1,519 @@
+{
+  "address": "ArgYg6m9JrvYqWFaoaaCBspAVDHD8omucxuCiPWsxB5h",
+  "metadata": {
+    "name": "ccip_hello",
+    "version": "0.1.0",
+    "spec": "0.1.0",
+    "description": "Created with Anchor"
+  },
+  "instructions": [
+    {
+      "name": "ccip_receive",
+      "docs": [
+        "Called by the CCIP OffRamp for every message sent to this program. The account checks make sure the call comes",
+        "from an OffRamp the trusted Router allows; they do not check who sent the message. If only some senders may",
+        "reach your program, also check `message.source_chain_selector` and `message.sender` against your own allowlist."
+      ],
+      "discriminator": [
+        11,
+        244,
+        9,
+        249,
+        44,
+        83,
+        47,
+        245
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "docs": [
+            "The OffRamp's signer PDA for this program. The OffRamp passes it first."
+          ],
+          "signer": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  101,
+                  120,
+                  116,
+                  101,
+                  114,
+                  110,
+                  97,
+                  108,
+                  95,
+                  101,
+                  120,
+                  101,
+                  99,
+                  117,
+                  116,
+                  105,
+                  111,
+                  110,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              },
+              {
+                "kind": "const",
+                "value": [
+                  146,
+                  115,
+                  91,
+                  94,
+                  49,
+                  161,
+                  41,
+                  37,
+                  42,
+                  132,
+                  245,
+                  126,
+                  67,
+                  175,
+                  214,
+                  58,
+                  169,
+                  124,
+                  32,
+                  32,
+                  142,
+                  223,
+                  203,
+                  248,
+                  232,
+                  150,
+                  179,
+                  89,
+                  41,
+                  65,
+                  226,
+                  80
+                ]
+              }
+            ],
+            "program": {
+              "kind": "account",
+              "path": "offramp_program"
+            }
+          }
+        },
+        {
+          "name": "offramp_program"
+        },
+        {
+          "name": "allowed_offramp",
+          "docs": [
+            "only if the Router allows the OffRamp. This is what makes the call trustworthy."
+          ]
+        },
+        {
+          "name": "state",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  115,
+                  116,
+                  97,
+                  116,
+                  101
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "message",
+          "type": {
+            "defined": {
+              "name": "Any2SVMMessage"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "initialize",
+      "docs": [
+        "Stores the CCIP Router this program trusts. Only the program's upgrade authority may call it, so nobody can",
+        "initialize the program first, between its deployment and yours, with a Router of their own."
+      ],
+      "discriminator": [
+        175,
+        175,
+        109,
+        31,
+        13,
+        152,
+        155,
+        237
+      ],
+      "accounts": [
+        {
+          "name": "state",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  115,
+                  116,
+                  97,
+                  116,
+                  101
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        },
+        {
+          "name": "program",
+          "address": "ArgYg6m9JrvYqWFaoaaCBspAVDHD8omucxuCiPWsxB5h"
+        },
+        {
+          "name": "program_data"
+        }
+      ],
+      "args": [
+        {
+          "name": "router",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
+      "name": "send_to_evm",
+      "docs": [
+        "Sends a message to an EVM chain through the CCIP Router, signed by this program's `ccip_sender` PDA.",
+        "`router_data` and the remaining accounts are the Router instruction `svm.sendInstruction` built for that PDA.",
+        "`max_fee` lamports move from the owner to the PDA first, as the Router takes its fee from the PDA; whatever it",
+        "does not take goes back to the owner. Only the owner may call this: the PDA signs any Router instruction it is",
+        "given, so do not open it to other callers without checking what they send."
+      ],
+      "discriminator": [
+        114,
+        136,
+        233,
+        74,
+        157,
+        227,
+        180,
+        209
+      ],
+      "accounts": [
+        {
+          "name": "state",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  115,
+                  116,
+                  97,
+                  116,
+                  101
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "owner",
+          "writable": true,
+          "signer": true,
+          "relations": [
+            "state"
+          ]
+        },
+        {
+          "name": "ccip_sender",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  99,
+                  105,
+                  112,
+                  95,
+                  115,
+                  101,
+                  110,
+                  100,
+                  101,
+                  114
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "router",
+          "relations": [
+            "state"
+          ]
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "router_data",
+          "type": "bytes"
+        },
+        {
+          "name": "max_fee",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "set_paused",
+      "docs": [
+        "While paused, `ccip_receive` fails, so the message can be retried later."
+      ],
+      "discriminator": [
+        91,
+        60,
+        125,
+        192,
+        176,
+        225,
+        166,
+        218
+      ],
+      "accounts": [
+        {
+          "name": "state",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  115,
+                  116,
+                  97,
+                  116,
+                  101
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "owner",
+          "signer": true,
+          "relations": [
+            "state"
+          ]
+        }
+      ],
+      "args": [
+        {
+          "name": "paused",
+          "type": "bool"
+        }
+      ]
+    }
+  ],
+  "accounts": [
+    {
+      "name": "HelloState",
+      "discriminator": [
+        232,
+        42,
+        134,
+        76,
+        92,
+        238,
+        90,
+        241
+      ]
+    }
+  ],
+  "events": [
+    {
+      "name": "MessageReceived",
+      "discriminator": [
+        231,
+        68,
+        47,
+        77,
+        173,
+        241,
+        157,
+        166
+      ]
+    }
+  ],
+  "errors": [
+    {
+      "code": 6000,
+      "name": "InvalidCaller",
+      "msg": "The caller is not an OffRamp the Router allows"
+    },
+    {
+      "code": 6001,
+      "name": "Paused",
+      "msg": "Receiving is paused"
+    },
+    {
+      "code": 6002,
+      "name": "DataTooLong",
+      "msg": "The message data is longer than 256 bytes"
+    },
+    {
+      "code": 6003,
+      "name": "Unauthorized",
+      "msg": "Only the program's upgrade authority can initialize it"
+    }
+  ],
+  "types": [
+    {
+      "name": "Any2SVMMessage",
+      "docs": [
+        "The message the OffRamp passes to `ccip_receive`, Borsh-encoded in this field order."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "message_id",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "source_chain_selector",
+            "type": "u64"
+          },
+          {
+            "name": "sender",
+            "type": "bytes"
+          },
+          {
+            "name": "data",
+            "type": "bytes"
+          },
+          {
+            "name": "token_amounts",
+            "type": {
+              "vec": {
+                "defined": {
+                  "name": "SVMTokenAmount"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "HelloState",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "owner",
+            "type": "pubkey"
+          },
+          {
+            "name": "router",
+            "type": "pubkey"
+          },
+          {
+            "name": "paused",
+            "type": "bool"
+          },
+          {
+            "name": "received",
+            "type": "u64"
+          },
+          {
+            "name": "sent",
+            "type": "u64"
+          },
+          {
+            "name": "last_source_chain_selector",
+            "type": "u64"
+          },
+          {
+            "name": "last_sender",
+            "type": "bytes"
+          },
+          {
+            "name": "last_data",
+            "type": "bytes"
+          }
+        ]
+      }
+    },
+    {
+      "name": "MessageReceived",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "message_id",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "SVMTokenAmount",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "token",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    }
+  ]
+}

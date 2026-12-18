@@ -10,7 +10,7 @@ programs (OffRamp, Router, RMN Remote, FeeQuoter). The harness is imported from 
 In a Hardhat 3 project:
 
 ```sh
-npm i -D @chainlink/local@0.3.2-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0" "hardhat@^3.1.10" "@nomicfoundation/hardhat-ethers@^4.0.5"
+npm i -D @chainlink/local@0.3.3-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0" "hardhat@^3.1.10" "@nomicfoundation/hardhat-ethers@^4.0.5"
 ```
 
 Solana support is in beta, published under the `beta` npm tag from `0.3.2-beta`: a plain `npm i @chainlink/local`
@@ -321,6 +321,60 @@ the EVM destination (one chain, the Sepolia selector, 20-byte addresses) and the
 holders; fees are paid in SOL; on 2.0 only the Router's config names it). Delivery to the EVM chain is `CCIPLocalSvmLane`
 (see "Routing both ways"), with no commit, verifier or RMN check.
 
+## Your own Solana program
+
+`exampleReceiver()` is a stand-in. Your own program (Anchor or not) receives and sends the same way, through the real
+CCIP programs. [`ccip_hello`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/fixtures/ccip-hello/src/lib.rs) is a complete Anchor example of
+both, and [`AnchorProgram.test.ts`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/AnchorProgram.test.ts) tests it on both lane versions.
+
+**Receiving.** The OffRamp calls an instruction named `ccip_receive` (Anchor discriminator `[0x0b, 0xf4, 0x09, 0xf9,
+0x2c, 0x53, 0x2f, 0xf5]`) with the message as `Any2SVMMessage { message_id: [u8; 32], source_chain_selector: u64,
+sender: Vec<u8>, data: Vec<u8>, token_amounts: Vec<SVMTokenAmount { token: Pubkey, amount: u64 }> }`. The first three
+accounts are the OffRamp's: its signer PDA (`["external_execution_config", your program id]` of the OffRamp program, a
+signer), the OffRamp program, and the Router's `["allowed_offramp", source chain selector (u64 LE), OffRamp]` PDA,
+which exists, owned by the Router, only for an OffRamp the Router allows. Check both PDAs against the Router you trust
+(stored at initialization: `svm.ccip.router`). Both are needed: any program can sign its own signer PDA for your
+program, so the `allowed_offramp` check is what keeps out an OffRamp the Router never allowed (the test calls
+`ccip_receive` from such a fake OffRamp). Let only the program's upgrade authority initialize it, so nobody
+initializes it first with a Router of their own. These checks say where the call comes from, not who sent the message:
+check `source_chain_selector` and `sender` yourself if only some senders may reach you. Your own accounts follow, in
+the order of the message's `receiverAccounts` (or the `accounts` of `svmExtraArgs`). Load the program with
+`svm.deployProgram(path, programId)` (the payer becomes its upgrade authority), initialize it, and deliver to it with
+`deliver`, `routeToSvm` or a fork route.
+
+**Sending by CPI.** For a program that sends, `svm.sendInstruction` builds the Router instruction `send` would run, for
+a sender that signs elsewhere, typically your program's PDA:
+
+```ts
+const [ccipSender] = PublicKey.findProgramAddressSync([Buffer.from("ccip_sender")], programId);
+const routerInstruction = await svm.sendInstruction({ sender: ccipSender, receiver: evmAddress, data, gasLimit: 300_000n });
+// Your program forwards routerInstruction.keys and routerInstruction.data to the Router with invoke_signed (the PDA
+// signs) and first moves the fee, in SOL, to the PDA. Pass the keys as remaining accounts:
+const send = await program.methods.sendToEvm(routerInstruction.data, new anchor.BN(1_000_000_000))
+  .accounts({ owner: svm.payer.publicKey })
+  .remainingAccounts(routerInstruction.keys.map((key) => ({ ...key, isSigner: false })))
+  .instruction();
+// Send it in a v0 transaction with an address lookup table and a 1,400,000 compute-unit limit (see below), then:
+const [sent] = await svm.sentMessages({ signature });    // the message the Router emitted, sender = the PDA
+const [routed] = await routeFromSvm(svm, lane, sent);    // or routeForkFromSvm
+```
+
+- `sendInstruction` takes the options of `send`, with `sender` a `PublicKey`, and checks them the same way. It returns
+  `ccip_send_v2` (2.0) or `ccip_send` (1.6) with the sender marked as signer. Nothing is sent. On a fork it follows
+  `destChainSelector`, like `send`.
+- The sender pays the fee in native SOL, so fund the PDA before the CPI: the example moves `max_fee` lamports from its
+  owner and returns what the Router did not take. On 1.6 the sender's first send to a chain also pays the rent of its
+  nonce account. The local fees are simulated and differ by lane (about 0.0007 SOL on 2.0 and 0.3 SOL on 1.6 for a
+  short message), so leave room. A token send also needs the PDA to approve the Router's fee billing signer
+  (`["fee_billing_signer"]` of the Router) for the amount, as `send` does for a wallet.
+- With the Router's accounts in it, the transaction can pass Solana's 1,232 bytes (on 2.0 it does, by about 20 bytes):
+  put the accounts in an address lookup table and send a v0 transaction. Extend the table 20 addresses at a time (an
+  extension carries 32 bytes per address; a token send has about 36). A table is usable from the slot after it is
+  extended, and the local Surfnet makes a slot per transaction, so send one more transaction before using it.
+  [`sendWithLookupTable`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/helpers/lookupTable.ts) does all of this, and
+  [`AnchorProgram.test.ts`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/AnchorProgram.test.ts) sets a 1,400,000 compute-unit limit before the program's
+  instruction.
+
 ## Routing both ways
 
 `routeToSvm` takes EVM -> Solana messages to the real OffRamp; `routeFromSvm` takes Solana -> EVM messages to the EVM
@@ -402,7 +456,7 @@ for the Solana ones. A `Failure` is a delivery too and is not retried.
   the 2.0 bundle ships no such program. So the hook sends the reply from a funded wallet with `svm.send`, which is what
   the program would have sent.
 
-The repository's `test/smoke/svm/RouteFromSvm.test.ts` plays a ping-pong this way: its `SvmPingPong` contract
+The repository's [`RouteFromSvm.test.ts`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/RouteFromSvm.test.ts) plays a ping-pong this way: its `SvmPingPong` contract
 (`src/test/ccip/`, not part of the npm package) sends `count + 1` to the example receiver program on every message from
 Solana until `maxCount`, and the hook replies from a wallet.
 
@@ -468,9 +522,12 @@ CCIP programs execute it. Both forks are local: nothing is broadcast.
 | Base | mainnet-beta | 1.6 | `8453` | `baseMainnetFork`, `BASE_MAINNET_RPC_URL` |
 | BNB Chain | mainnet-beta | 1.6 | `56` | `bnbMainnetFork`, `BNB_MAINNET_RPC_URL` |
 
-`SVM_FORK_LANES[chainId]` gives the lane's live `router`, `ccipVersion`, `evmChainSelector`, `solanaChainSelector` and
-`cluster`, and `ccipBnM` (the EVM token and its devnet mint) on the testnet lanes. Only the Router is registered: the
-OnRamp and OffRamp are resolved on-chain. Use an archive-capable RPC URL for the EVM chain (BNB Chain testnet: a
+The CCIP column is the version each lane ran on 4 Dec 2026. Fork mode does not rely on it: it reads the version of
+each message and of the live programs, so a lane that moves to another CCIP version keeps working.
+
+`SVM_FORK_LANES[chainId]` gives the lane's live `router`, `evmChainSelector`, `solanaChainSelector` and `cluster`,
+`ccipBnM` (the EVM token and its devnet mint) on the testnet lanes, and `ccipVersion`, the CCIP column above. Only the
+Router is registered: the OnRamp and OffRamp are resolved on-chain. Use an archive-capable RPC URL for the EVM chain (BNB Chain testnet: a
 provider endpoint that forks, e.g. `https://bsc-testnet-rpc.publicnode.com`). Fork the EVM chain in
 `hardhat.config.ts`, with the RPC URL read from the environment (or the Hardhat keystore):
 
@@ -520,17 +577,20 @@ svm.stop();
 - It returns an `SvmFork` (an `SvmLocal` plus `deliverEvmMessage`): `deliver`, `retry`, `deliverEncoded`,
   `deployProgram`, `connection` and `stop` work as in local mode, and `svm.ccip.chainSelector` is the cluster's
   selector. `send` and the token helpers work too, with the limits below.
-- CCIP 1.6 lanes: the same fork also serves these EVM chains, through the live 1.6 OffRamp. Omit the selector for the 2.0
-  chain (Sepolia on devnet, Ethereum on mainnet-beta).
+- The fork serves these EVM chains, each on the CCIP version the live programs run for it, read when the fork starts
+  and per direction. To Solana: CCIP 2.0 when the live 2.0 OffRamp has the chain enabled, else 1.6. From Solana: 2.0
+  when the live Router has a 2.0 destination config for the chain and the live FeeQuoter has it enabled, else 1.6 on
+  the same terms.
 
-  | Cluster | CCIP 1.6 chains |
+  | Cluster | EVM chains |
   | --- | --- |
-  | devnet | Arbitrum Sepolia, Base Sepolia, BNB Chain testnet |
-  | mainnet-beta | Arbitrum, Base, BNB Chain |
+  | devnet | Ethereum Sepolia, Arbitrum Sepolia, Base Sepolia, BNB Chain testnet |
+  | mainnet-beta | Ethereum, Arbitrum, Base, BNB Chain |
 
-  `svm.deliver({ sourceChainSelector })` and `svm.send({ destChainSelector })` pick the lane by the chain's selector;
-  `svm.retry(messageId)` follows the lane the message was delivered on. A selector that is not one of the cluster's
-  lanes throws and lists the supported chains. A 1.6 delivery commits a one-message root and executes it, from the onRamp
+  `svm.deliver({ sourceChainSelector })` and `svm.send({ destChainSelector })` pick the lane by the chain's selector
+  (default: Sepolia on devnet, Ethereum on mainnet-beta); `svm.retry(messageId)` follows the lane the message was
+  delivered on. A selector that is not one of the cluster's lanes throws and lists the supported chains with their
+  versions. The fork installs the local committee for every 2.0 source chain. A 1.6 delivery commits a one-message root and executes it, from the onRamp
   the live OffRamp holds for the chain and with the live next sequence number. A 1.6 `send` needs no setup either; it is
   out-of-order (nonce 0), as the live destination configs require, with the fee in native SOL. Tokens work as above, with
   `destChainSelector`: the live pool's chain config for that chain is used.
@@ -538,11 +598,12 @@ svm.stop();
   `CCIPMessageSent` fields `messageId`, `sourceChainSelector`, `sequenceNumber`, `nonce`, `sender`, `data`, `receiver`,
   `extraArgs`, `tokenAmounts`). It commits a root with the message's own id and sequence number (which must be the one
   the live OffRamp expects next) and executes it with the compute units, accounts and token receiver of its
-  `SVMExtraArgsV1`. `retryToSvm(svm, messageId)` and `svm.retry(messageId)` retry a failure.
+  `SVMExtraArgsV1`. It works for any chain the live 1.6 OffRamp has enabled, whichever version its lane runs. `retryToSvm(svm, messageId)` and `svm.retry(messageId)` retry a
+  failure.
 - Deploy your own receiver program with `svm.deployProgram`, as the cluster does not have it. Do not reuse the id of a
   program that already exists on the cluster: its state is live state.
-- `svm.send` goes through the live Router to the cluster's 2.0 chain (Sepolia on devnet, Ethereum on mainnet-beta), or
-  to a 1.6 chain with `destChainSelector`. No
+- `svm.send` goes through the live Router to `destChainSelector` (default: Sepolia on devnet, Ethereum on
+  mainnet-beta), on the version of that chain's lane. No
   send setup runs, so the live FeeQuoter and Router configuration is untouched, the live default executor applies, and
   the fee is the live one, in native SOL (fund the sender; paying in LINK is not supported). Tokens are the cluster's
   live mints only, classic SPL Token or Token-2022 (devnet CCIP-BnM is Token-2022). `send({ token })` needs the mint in
@@ -557,8 +618,8 @@ svm.stop();
   `keccak256(encodedMessage)` the message id) and runs it with `svm.deliverEncoded` and the compute units it encodes.
   The Solana message id is the EVM one, so `retryToSvm(svm, result.evmMessageId)` retries a failure. It throws when the
   receipt sent nothing to Solana or `svm` forks the other cluster. `readSvmSends(receipt, { provider })` returns the
-  messages without delivering them. Both need only an ethers `Provider` connected to the EVM fork. On a CCIP 1.6 lane
-  the event is the 1.6 OnRamp's `CCIPMessageSent` (same emitter check); `readSvmSends` returns each send as an
+  messages without delivering them. Both need only an ethers `Provider` connected to the EVM fork. They also read a CCIP
+  1.6 OnRamp's `CCIPMessageSent` (same emitter check), whichever the live OnRamp emitted; `readSvmSends` returns it as an
   `EvmToSvmMessage` (`send.message`: ids, sequence number, sender, data, 32-byte receiver, raw `extraArgs`, token
   amounts), and `routeForkToSvm` hands it to the Solana fork's `svm.deliverEvmMessage`.
 - `svm.deliverEncoded(encodedMessage, { computeUnits? })` executes a CCIP 2.0 message that is already encoded
@@ -575,8 +636,8 @@ svm.stop();
   per message. A receiver or token failure is a `Failure` with the decoded reason (a receiver out of gas says so);
   call again to retry, with `gasLimitOverride` at least the message's limit. A message already executed, or a retry
   that fails again, throws. On anvil, pass `evmForkConnection(provider)` as `connection` (see "Foundry").
-- On a CCIP 1.6 lane `routeForkFromSvm` takes `SvmSentMessage`s with `ccipVersion: "1.6"` and runs the live 1.6
-  OffRamp's `commit` and then `execute`. The one cheatcode: the OffRamp's `owner()` is impersonated once to install
+- `routeForkFromSvm` runs `SvmSentMessage`s with `ccipVersion: "1.6"` on the live 1.6 OffRamp instead, with `commit`
+  and then `execute`; one call takes messages of one version. A chain can have both OffRamps for Solana. The one cheatcode: the OffRamp's `owner()` is impersonated once to install
   local OCR3 signers (commit: 4 keys, 2 sign) and your first signer as transmitter, and the impersonation stops; the
   live configs' verification flags stay. Each message is committed as a Merkle root of its own (the live source config
   has RMN verification off, so it goes in the unblessed roots). Checked first, before any message runs: source and
@@ -625,7 +686,7 @@ Requirements: Foundry (`foundryup`; tested with 1.8.3), Node.js 22.18 or newer (
 package with its Solana peers, without Hardhat:
 
 ```sh
-npm i -D @chainlink/local@0.3.2-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0"
+npm i -D @chainlink/local@0.3.3-beta @solana/surfpool@1.7.0 "@solana/web3.js@^1.98" "@anchor-lang/core@^1.2" "ethers@^6.17.0"
 ```
 
 In `foundry.toml`, set `libs = ["node_modules"]` and `evm_version = "cancun"`, plus `ffi = true` only for the

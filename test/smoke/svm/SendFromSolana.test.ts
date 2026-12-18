@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
-import { Keypair, LAMPORTS_PER_SOL, type PublicKey } from "@solana/web3.js";
+import { ComputeBudgetProgram, Keypair, LAMPORTS_PER_SOL, PublicKey, TransactionInstruction } from "@solana/web3.js";
 import { keccak256 } from "ethers";
 import {
   startSvmLocal,
@@ -9,6 +9,8 @@ import {
   type SvmLocal,
 } from "../../../scripts/svm/index.ts";
 import { NO_EXECUTION_EXECUTOR, PLACEHOLDER_OFFRAMP_2_0 } from "../../../scripts/svm/send20.ts";
+import { TOKEN_PROGRAM, associatedTokenAddress } from "../../../scripts/svm/tokens.ts";
+import { sendWithLookupTable } from "./helpers/lookupTable.ts";
 
 const VERSIONS: CcipVersion[] = ["2.0", "1.6"];
 const SVM_SELECTOR = 16423721717087811551n;
@@ -95,8 +97,10 @@ for (const ccipVersion of VERSIONS) {
         (error: Error) => error.message,
       );
       console.log(`[svm-result] unfunded sender@${ccipVersion}: ${unfunded}`);
-      // 1.6 fails in the Router's fee transfer; 2.0 already in its account resolution, which needs the sender to exist.
-      assert.match(unfunded, ccipVersion === "1.6" ? /send failed.*GetFee/ : /account resolution failed.*AccountNotFound/);
+      // Both fail when the Router takes the fee in SOL (the System Program's error 1, insufficient funds): 1.6 after
+      // the FeeQuoter's GetFee, 2.0 after its QuoteGasForExecV2.
+      assert.match(unfunded, ccipVersion === "1.6" ? /send failed.*GetFee/ : /send failed.*"Custom":1.*QuoteGasForExecV2/);
+      assert.match(unfunded, /Transfer: insufficient lamports \d+, need \d+; fund the sender with SOL/);
       await fund(fresh.publicKey);
       const freshSent = await svm.send({ sender: fresh, receiver: EVM_RECEIVER, data: Buffer.from("fresh") });
       assert.deepEqual(freshSent.sender, fresh.publicKey.toBytes());
@@ -136,6 +140,41 @@ for (const ccipVersion of VERSIONS) {
       assert.equal(sent.data.length, 0);
       assert.equal(sent.token?.amount, ONE_TOKEN);
       assert.equal(await svm.tokenBalance(token.mint, owner.publicKey), 0n);
+    });
+
+    it("sendInstruction builds a send its sender signs itself: a token, after approving the fee billing signer", async () => {
+      const owner = Keypair.generate();
+      await fund(owner.publicKey);
+      await svm.mintTokens(token.mint, owner.publicKey, 2n * ONE_TOKEN);
+      const instruction = await svm.sendInstruction({ sender: owner.publicKey, receiver: EVM_RECEIVER, data: Buffer.from("signed"), token: { mint: token.mint, amount: ONE_TOKEN } });
+      assert.ok(instruction.programId.equals(svm.ccip.router));
+      const budget = ComputeBudgetProgram.setComputeUnitLimit({ units: 1_400_000 });
+
+      // The Router pulls the token through its fee billing signer, so without an approval the token program refuses.
+      await assert.rejects(sendWithLookupTable(svm, [budget, instruction], [owner]), /custom program error: 0x4|"Custom":4/);
+
+      // SPL Token `Approve` (tag 4), as `send` does for a wallet.
+      const [billingSigner] = PublicKey.findProgramAddressSync([Buffer.from("fee_billing_signer")], svm.ccip.router);
+      const data = Buffer.alloc(9);
+      data[0] = 4;
+      data.writeBigUInt64LE(ONE_TOKEN, 1);
+      const approve = new TransactionInstruction({
+        programId: TOKEN_PROGRAM,
+        keys: [
+          { pubkey: associatedTokenAddress(token.mint, owner.publicKey, TOKEN_PROGRAM), isSigner: false, isWritable: true },
+          { pubkey: billingSigner, isSigner: false, isWritable: false },
+          { pubkey: owner.publicKey, isSigner: true, isWritable: false },
+        ],
+        data,
+      });
+      const signature = await sendWithLookupTable(svm, [budget, approve, instruction], [owner]);
+
+      const [sent] = await svm.sentMessages({ signature });
+      assert.deepEqual(sent.sender, owner.publicKey.toBytes());
+      assert.equal(Buffer.from(sent.data).toString(), "signed");
+      assert.equal(sent.token?.mint.toBase58(), token.mint.toBase58());
+      assert.equal(sent.token?.amount, ONE_TOKEN);
+      assert.equal(await svm.tokenBalance(token.mint, owner.publicKey), ONE_TOKEN);
     });
 
     it("mints tokens on top of an existing balance and into the supply", async () => {

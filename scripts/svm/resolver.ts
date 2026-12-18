@@ -5,7 +5,6 @@
 // Resolution is read-only simulation, so it never changes state.
 
 import {
-  Keypair,
   PublicKey,
   TransactionInstruction,
   TransactionMessage,
@@ -73,7 +72,10 @@ export async function resolveAccounts(opts: {
   connection: Connection;
   programId: PublicKey;
   idl: { instructions: IdlInstruction[] };
-  payer: Keypair;
+  /** Fee payer of the simulated transactions: an existing, funded account. */
+  payer: PublicKey;
+  /** The account the resolution resolves for (the instruction's signer). Default: `payer`. */
+  caller?: PublicKey;
   config: PublicKey;
   ixData: Uint8Array;
   maxRounds?: number;
@@ -92,14 +94,14 @@ export async function resolveAccounts(opts: {
   for (let round = 0; round < (opts.maxRounds ?? 32); round++) {
     const stage = stageName.get(discriminator.toString("hex")) ?? discriminator.toString("hex");
     const message = new TransactionMessage({
-      payerKey: payer.publicKey,
+      payerKey: payer,
       // Replaced by the node: Surfnet rejects a simulated blockhash once a few hundred slots old.
       recentBlockhash: PublicKey.default.toBase58(),
       instructions: [
         new TransactionInstruction({
           programId,
           keys: askKeys.map((pubkey) => ({ pubkey, isSigner: false, isWritable: false })),
-          data: Buffer.concat([discriminator, encodeResolveParams(payer.publicKey, opts.ixData, metadata)]),
+          data: Buffer.concat([discriminator, encodeResolveParams(opts.caller ?? payer, opts.ixData, metadata)]),
         }),
       ],
     }).compileToV0Message();

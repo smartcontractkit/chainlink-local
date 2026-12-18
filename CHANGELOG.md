@@ -6,6 +6,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3-beta] - 17 December 2026
+
+Solana programs that send through CCIP by CPI, and fork mode that follows each lane's live CCIP version. Published under
+the `beta` npm tag: `npm install @chainlink/local@0.3.3-beta`, or
+`forge install smartcontractkit/chainlink-local@v0.3.3-beta`. No breaking API changes since `0.3.2-beta`; some error
+messages change (see Changed).
+
+### Dependencies
+
+| Package                   | Version |
+| ------------------------- | ------- |
+| @chainlink/contracts-ccip | 2.0.0   |
+| @chainlink/contracts      | 1.5.0   |
+
+### Added
+
+- Solana programs that send by CPI: `svm.sendInstruction(options)` returns the Router instruction `svm.send` would run
+  (`ccip_send_v2` on CCIP 2.0, `ccip_send` on 1.6) for a sender that signs elsewhere, such as a program's PDA. The
+  program forwards it to the Router with `invoke_signed`; `svm.sentMessages` and `routeFromSvm` then work as for a
+  wallet's send. "Your own Solana program" in `scripts/svm/README.md` covers receiving and sending from your own
+  program, with an Anchor example in
+  [`test/smoke/svm/fixtures/ccip-hello`](https://github.com/smartcontractkit/chainlink-local/blob/v0.3.3-beta/test/smoke/svm/fixtures/ccip-hello/src/lib.rs).
+
+### Changed
+
+- On CCIP 2.0, `svm.send` from a wallet without enough SOL now fails when the Router takes the fee, as on 1.6, instead
+  of earlier in account resolution with `AccountNotFound`: account resolution simulates with the runtime's payer and
+  resolves for the sender. A failed SOL transfer is now named in the error on both lanes:
+  `…: Transfer: insufficient lamports <have>, need <need>; fund the sender with SOL`.
+- Fork mode reads each lane's CCIP version from the live chains instead of a version fixed per EVM chain, so it follows
+  a lane that moves to another CCIP version. `readSvmSends` and `routeForkToSvm` read a CCIP 2.0 or 1.6
+  `CCIPMessageSent`, whichever the live OnRamp emitted. `routeForkFromSvm` runs each message on the live OffRamp of the
+  message's own version (one version per call). `startSvmFork` reads, per chain and direction, the version the live
+  Solana programs run, and installs the local committee for every CCIP 2.0 source chain. `svm.deliverEvmMessage` takes
+  a message from any chain the live 1.6 OffRamp has enabled. An unknown chain selector's error lists the supported
+  chains with the version of each lane. `SVM_FORK_LANES[chainId].ccipVersion` is now for reference only.
+
 ## [0.3.2-beta] - 14 December 2026
 
 Solana (SVM) support, in beta. Published under the `beta` npm tag: `npm install @chainlink/local@0.3.2-beta`, or
@@ -1121,3 +1158,4 @@ to the tag.
 [0.3.0]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.0
 [0.3.1]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.1
 [0.3.2-beta]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.2-beta
+[0.3.3-beta]: https://github.com/smartcontractkit/chainlink-local/releases/tag/v0.3.3-beta
