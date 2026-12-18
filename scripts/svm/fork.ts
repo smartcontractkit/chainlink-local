@@ -23,7 +23,7 @@ import { Sender20 } from "./send20.ts";
 import type { SentMessagesOptions, SvmSendInstructionOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 import { addressOf, sortedCommittee } from "./signatures.ts";
 import type { BurnMintToken, LinkTokenOptions } from "./tokens.ts";
-import { COMMITTEE_SIZE, COMMITTEE_THRESHOLD, loadPrograms } from "./trust.ts";
+import { COMMITTEE_SIZE, COMMITTEE_THRESHOLD, loadPrograms, type AnchorProgram } from "./trust.ts";
 import { COMMIT_CONFIG_DIGEST, EXECUTION_CONFIG_DIGEST, F_1_6, committee16, loadPrograms16, type CcipPrograms16 } from "./trust16.ts";
 
 const { BN } = anchor;
@@ -51,7 +51,7 @@ type LaneVersion = "2.0" | "1.6";
 interface ForkLane extends ForkChain {
   /** EVM -> Solana: the OffRamps with an enabled source config for the chain (2.0 also needs the verifier's config). */
   toSolana: LaneVersion[];
-  /** Solana -> EVM: the Router's destination configs for the chain. */
+  /** Solana -> EVM: the Router's destination configs for the chain whose FeeQuoter config is enabled. */
   fromSolana: LaneVersion[];
 }
 
@@ -140,35 +140,42 @@ async function assertReachable(rpcUrl: string, endpoint: string): Promise<void> 
 /**
  * The CCIP versions of each chain's live lanes, from the accounts the programs check: EVM -> Solana runs on an OffRamp
  * whose source config for the chain is enabled (on 2.0 the CommitteeVerifier also needs the chain's config); Solana ->
- * EVM on the version the Router has a destination config for. `programs16` is undefined when the cluster has no 1.6
- * OffRamp.
+ * EVM on a version the Router has a destination config for and the FeeQuoter has the chain enabled on (the 2.0 send
+ * reads the FeeQuoter's `dest_chain_v2`, the 1.6 send its `dest_chain`). `programs16` is undefined when the cluster
+ * has no 1.6 OffRamp. Exported for its tests.
  */
-async function readLanes(
-  connection: Connection,
+export async function readLanes(
+  connection: Pick<Connection, "getMultipleAccountsInfo">,
   chains: readonly ForkChain[],
-  programs: ReturnType<typeof loadPrograms>,
-  programs16: CcipPrograms16 | undefined,
+  programs: Pick<ReturnType<typeof loadPrograms>, "offRamp" | "feeQuoter">,
+  programs16: Pick<CcipPrograms16, "offRamp"> | undefined,
 ): Promise<ForkLane[]> {
   const offRamp = new PublicKey(CCIP_PROGRAMS.ccip_offramp);
   const offRamp16 = new PublicKey(CCIP_PROGRAMS_1_6.ccip_offramp);
   const verifier = new PublicKey(CCIP_PROGRAMS.committee_verifier);
   const router = new PublicKey(CCIP_PROGRAMS.ccip_router);
+  const feeQuoter = new PublicKey(CCIP_PROGRAMS.fee_quoter);
   const lanes: ForkLane[] = [];
   for (const chain of chains) {
     const seed = selectorSeed(chain.selector);
-    const [source, verifierConfig, source16, destination, destination16] = await connection.getMultipleAccountsInfo([
+    const [source, verifierConfig, source16, destination, destination16, fees, fees16] = await connection.getMultipleAccountsInfo([
       pda([Buffer.from(SEEDS.sourceChain), seed], offRamp),
       pda([Buffer.from(SEEDS.remoteChain), seed], verifier),
       pda([Buffer.from(SEEDS.sourceChain), seed], offRamp16),
       pda([Buffer.from("dest_chain_state_v2"), seed], router),
       pda([Buffer.from("dest_chain_state"), seed], router),
+      pda([Buffer.from("dest_chain_v2"), seed], feeQuoter),
+      pda([Buffer.from("dest_chain"), seed], feeQuoter),
     ]);
+    const enabled = (program: AnchorProgram, account: string, info: { data: Buffer } | null) =>
+      info !== null && program.coder.accounts.decode(account, info.data).config.isEnabled === true;
     const toSolana: LaneVersion[] = [];
     const fromSolana: LaneVersion[] = [];
-    if (source && verifierConfig && programs.offRamp.coder.accounts.decode("sourceChain", source.data).config.isEnabled) toSolana.push("2.0");
-    if (programs16 && source16 && programs16.offRamp.coder.accounts.decode("sourceChain", source16.data).config.isEnabled) toSolana.push("1.6");
-    if (destination) fromSolana.push("2.0");
-    if (programs16 && destination16) fromSolana.push("1.6");
+    if (verifierConfig && enabled(programs.offRamp, "sourceChain", source)) toSolana.push("2.0");
+    if (programs16 && enabled(programs16.offRamp, "sourceChain", source16)) toSolana.push("1.6");
+    // One FeeQuoter program serves both versions; the 2.0 IDL decodes both of its destination accounts.
+    if (destination && enabled(programs.feeQuoter, "destChainV2", fees)) fromSolana.push("2.0");
+    if (programs16 && destination16 && enabled(programs.feeQuoter, "destChain", fees16)) fromSolana.push("1.6");
     lanes.push({ ...chain, toSolana, fromSolana });
   }
   return lanes;
@@ -191,7 +198,8 @@ export interface SvmFork extends SvmLocal {
  * EVM chains (Ethereum Sepolia, Arbitrum Sepolia, Base Sepolia and BNB Chain testnet on devnet; Ethereum, Arbitrum,
  * Base and BNB Chain on mainnet-beta). Which CCIP version each lane runs is read from the live accounts when the fork
  * starts, per direction: to Solana, CCIP 2.0 when the 2.0 OffRamp has the chain enabled, else 1.6; from Solana, CCIP
- * 2.0 when the Router has a 2.0 destination config for the chain, else 1.6.
+ * 2.0 when the Router has a 2.0 destination config for the chain and the FeeQuoter has its 2.0 config enabled, else
+ * 1.6 on the same terms.
  *
  * Nothing is deployed or initialised: the programs are the cluster's own, with their live configuration (including
  * the live source-chain configs of the OffRamps and an uncursed RMN Remote). The one change is the trust anchor. To

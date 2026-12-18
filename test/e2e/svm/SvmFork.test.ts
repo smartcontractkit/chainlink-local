@@ -65,18 +65,21 @@ type Version = "2.0" | "1.6";
 async function liveLane(connection: Connection, selector: bigint): Promise<{ to?: Version; from?: Version; enabled16: boolean }> {
   const seed = new anchor.BN(selector.toString()).toArrayLike(Buffer, "le", 8);
   const at = (seeds: Buffer[], program: string) => PublicKey.findProgramAddressSync(seeds, new PublicKey(program))[0];
-  const [source, verifier, source16, destination, destination16] = await connection.getMultipleAccountsInfo([
+  const [source, verifier, source16, destination, destination16, fees, fees16] = await connection.getMultipleAccountsInfo([
     at([Buffer.from("source_chain_state"), seed], CCIP_PROGRAMS.ccip_offramp),
     at([Buffer.from("remote_chain"), seed], CCIP_PROGRAMS.committee_verifier),
     at([Buffer.from("source_chain_state"), seed], CCIP_PROGRAMS_1_6.ccip_offramp),
     at([Buffer.from("dest_chain_state_v2"), seed], CCIP_PROGRAMS.ccip_router),
     at([Buffer.from("dest_chain_state"), seed], CCIP_PROGRAMS.ccip_router),
+    at([Buffer.from("dest_chain_v2"), seed], CCIP_PROGRAMS.fee_quoter),
+    at([Buffer.from("dest_chain"), seed], CCIP_PROGRAMS.fee_quoter),
   ]);
-  // `is_enabled` is byte 18 of the 2.0 `SourceChain` (discriminator, version, bump, selector) and byte 25 of the 1.6 one
-  // (discriminator, version, selector, min_seq_nr).
+  // `is_enabled` is byte 18 of the 2.0 OffRamp `SourceChain` (discriminator, version, bump, selector) and byte 25 of the
+  // 1.6 one (discriminator, version, selector, min_seq_nr); byte 54 of the FeeQuoter `DestChainV2` (discriminator,
+  // version, bump, selector, 36-byte state) and byte 53 of its `DestChain` (the same without the bump).
   const enabled16 = source16?.data[25] === 1;
   const to = source && verifier && source.data[18] === 1 ? "2.0" : enabled16 ? "1.6" : undefined;
-  const from = destination ? "2.0" : destination16 ? "1.6" : undefined;
+  const from = destination && fees?.data[54] === 1 ? "2.0" : destination16 && fees16?.data[53] === 1 ? "1.6" : undefined;
   return { to, from, enabled16 };
 }
 

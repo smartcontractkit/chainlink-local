@@ -579,7 +579,8 @@ svm.stop();
   selector. `send` and the token helpers work too, with the limits below.
 - The fork serves these EVM chains, each on the CCIP version the live programs run for it, read when the fork starts
   and per direction. To Solana: CCIP 2.0 when the live 2.0 OffRamp has the chain enabled, else 1.6. From Solana: 2.0
-  when the live Router has a 2.0 destination config for the chain, else 1.6.
+  when the live Router has a 2.0 destination config for the chain and the live FeeQuoter has it enabled, else 1.6 on
+  the same terms.
 
   | Cluster | EVM chains |
   | --- | --- |
