@@ -35,13 +35,6 @@ messages change (see Changed).
   of earlier in account resolution with `AccountNotFound`: account resolution simulates with the runtime's payer and
   resolves for the sender. A failed SOL transfer is now named in the error on both lanes:
   `…: Transfer: insufficient lamports <have>, need <need>; fund the sender with SOL`.
-- Fork mode reads each lane's CCIP version from the live chains instead of a version fixed per EVM chain, so it follows
-  a lane that moves to another CCIP version. `readSvmSends` and `routeForkToSvm` read a CCIP 2.0 or 1.6
-  `CCIPMessageSent`, whichever the live OnRamp emitted. `routeForkFromSvm` runs each message on the live OffRamp of the
-  message's own version (one version per call). `startSvmFork` reads, per chain and direction, the version the live
-  Solana programs run, and installs the local committee for every CCIP 2.0 source chain. `svm.deliverEvmMessage` takes
-  a message from any chain the live 1.6 OffRamp has enabled. An unknown chain selector's error lists the supported
-  chains with the version of each lane. `SVM_FORK_LANES[chainId].ccipVersion` is now for reference only.
 
 ## [0.3.2-beta] - 14 December 2026
 
