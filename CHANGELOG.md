@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.3-beta] - 17 December 2026
+## [0.3.3-beta] - 22 December 2026
 
 Solana programs that send through CCIP by CPI, and fork mode that follows each lane's live CCIP version. Published under
 the `beta` npm tag: `npm install @chainlink/local@0.3.3-beta`, or
