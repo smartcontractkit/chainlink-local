@@ -164,7 +164,9 @@ export function describeFailure(err: unknown, logs: string[], used: number, limi
     return `${program} ran out of heap (memory allocation failed, out of memory); see "Receiver account limits" in the README`;
   }
   const lastLog = logs.filter((line) => line.startsWith("Program log:")).at(-1);
-  return `${JSON.stringify(err)}${lastLog ? ` (${lastLog.replace(/^Program log: /, "")})` : ""}`;
+  // A SOL transfer that failed (the CCIP fee, a rent deposit) logs `Transfer: insufficient lamports <have>, need <need>`.
+  const lamports = logs.find((line) => line.startsWith("Transfer: insufficient lamports"));
+  return `${JSON.stringify(err)}${lastLog ? ` (${lastLog.replace(/^Program log: /, "")})` : ""}${lamports ? `: ${lamports}; fund the sender with SOL` : ""}`;
 }
 
 /** Guidance for the Anchor errors a receiver returns when the message's accounts do not fit it. */

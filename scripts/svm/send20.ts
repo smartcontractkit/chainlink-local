@@ -181,36 +181,41 @@ async function setupSend20(runtime: SvmRuntime, programs: CcipPrograms): Promise
 export class Sender20 extends SendSupport {
   private readonly programs: CcipPrograms;
   private readonly routerIdl: { instructions: { name: string; discriminator: number[] }[] };
-  /** The EVM chain the messages go to: the local lane's selector, or on a fork the cluster's EVM chain. */
+  /** The EVM chain the messages go to: the local lane's selector, or on a fork the default for a send that names none. */
   private readonly destChainSelector: bigint;
+  /** On a fork, a send's own `destChainSelector` is the destination; locally there is one lane. */
+  private readonly fork: boolean;
 
   /** Runs the send setup, then returns the sender. */
   static async create(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenOps): Promise<Sender20> {
     await setupSend20(runtime, programs);
-    const sender = new Sender20(runtime, programs, bundleDir, tokens, EVM_CHAIN_SELECTOR);
+    const sender = new Sender20(runtime, programs, bundleDir, tokens, EVM_CHAIN_SELECTOR, false);
     await sender.markSetupDone();
     return sender;
   }
 
   /**
-   * A sender for a fork: the lane to `destChainSelector` is the live one, so nothing is set up (`setupSend20` would
-   * overwrite the live FeeQuoter and Router configuration). The live default executor stays in the extra args.
+   * A sender for a fork: the lanes are the live ones, so nothing is set up (`setupSend20` would overwrite the live
+   * FeeQuoter and Router configuration). The live default executor stays in the extra args. `destChainSelector` is
+   * the destination of a send that names none.
    */
   static async createFork(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenOps, destChainSelector: bigint): Promise<Sender20> {
-    const sender = new Sender20(runtime, programs, bundleDir, tokens, destChainSelector);
+    const sender = new Sender20(runtime, programs, bundleDir, tokens, destChainSelector, true);
     await sender.markSetupDone();
     return sender;
   }
 
-  private constructor(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenOps, destChainSelector: bigint) {
+  private constructor(runtime: SvmRuntime, programs: CcipPrograms, bundleDir: string, tokens: TokenOps, destChainSelector: bigint, fork: boolean) {
     super(runtime, tokens, new PublicKey(CCIP_PROGRAMS.ccip_router));
     this.destChainSelector = destChainSelector;
+    this.fork = fork;
     this.programs = programs;
     this.routerIdl = readIdl(bundleDir, "ccip_router") as never;
   }
 
   protected async buildSend(send: CheckedSend): Promise<TransactionInstruction> {
     const { router } = this;
+    const destChainSelector = this.fork ? (send.destChainSelector ?? this.destChainSelector) : this.destChainSelector;
     // The 32-byte left-padded EVM address; the Router keeps the 20 the destination's `address_bytes_length` asks for.
     const receiver = Buffer.alloc(32);
     send.receiver.copy(receiver, 12);
@@ -237,7 +242,7 @@ export class Sender20 extends SendSupport {
     const encode = (resolutionMetadata: Uint8Array): Buffer =>
       this.programs.router.coder.instruction.encode("ccipSendV2", {
         params: {
-          destChainSelector: new BN(this.destChainSelector.toString()),
+          destChainSelector: new BN(destChainSelector.toString()),
           message,
           resolutionMetadata: Buffer.from(resolutionMetadata),
         },
@@ -248,7 +253,8 @@ export class Sender20 extends SendSupport {
       connection: this.runtime.connection,
       programId: router,
       idl: this.routerIdl,
-      payer: send.sender,
+      payer: this.runtime.payer.publicKey,
+      caller: send.sender,
       config: pda([Buffer.from(SEEDS.config)], router),
       ixData: encode(new Uint8Array(0)),
     });

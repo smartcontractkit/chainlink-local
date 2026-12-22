@@ -1,6 +1,8 @@
-// Fork mode, EVM side: on Hardhat 3 forks of Ethereum Sepolia and Ethereum mainnet, a real `ccipSend` to Solana is read
-// back from the live OnRamp (`readSvmSends`), and messages from Solana run on the live OffRamp (`routeForkFromSvm`).
-// Run with `npm run test:svm-fork-evm`; needs ETHEREUM_SEPOLIA_RPC_URL and ETHEREUM_MAINNET_RPC_URL in the environment.
+// Fork mode, EVM side, CCIP 2.0: on Hardhat 3 forks of the chains of `SVM_FORK_LANES`, a real `ccipSend` to Solana is
+// read back from a live 2.0 OnRamp (`readSvmSends`), and messages from Solana run on a live 2.0 OffRamp
+// (`routeForkFromSvm`). Each test runs where the chain's live OnRamp or OffRamp for Solana is 2.0, and is skipped
+// elsewhere (see ForkEvm16.test.ts). Run with `npm run test:svm-fork-evm`. Each chain is skipped when its RPC variable
+// is not set.
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { AbiCoder, Contract, ContractFactory, ZeroAddress, getBytes, keccak256, toUtf8Bytes, toUtf8String } from "ethers";
@@ -13,7 +15,13 @@ import { svmExtraArgs } from "../../../scripts/svm/extraArgs.ts";
 
 const FORKS = [
   { networkName: "sepoliaFork", rpcVariable: "ETHEREUM_SEPOLIA_RPC_URL", chainId: 11155111 },
+  { networkName: "arbitrumSepoliaFork", rpcVariable: "ARBITRUM_SEPOLIA_RPC_URL", chainId: 421614 },
+  { networkName: "baseSepoliaFork", rpcVariable: "BASE_SEPOLIA_RPC_URL", chainId: 84532 },
+  { networkName: "bnbTestnetFork", rpcVariable: "BNB_TESTNET_RPC_URL", chainId: 97 },
   { networkName: "ethereumMainnetFork", rpcVariable: "ETHEREUM_MAINNET_RPC_URL", chainId: 1 },
+  { networkName: "arbitrumMainnetFork", rpcVariable: "ARBITRUM_MAINNET_RPC_URL", chainId: 42161 },
+  { networkName: "baseMainnetFork", rpcVariable: "BASE_MAINNET_RPC_URL", chainId: 8453 },
+  { networkName: "bnbMainnetFork", rpcVariable: "BNB_MAINNET_RPC_URL", chainId: 56 },
 ] as const;
 
 /** Hides the RPC URLs in an error message: Hardhat and ethers errors can carry them. */
@@ -49,11 +57,30 @@ async function deployTestContract(ethers: Awaited<ReturnType<typeof connectFork>
   return contract;
 }
 
-/** Messages the way the live Solana Router sends them: the onRamp and OffRamp are the ones the live OffRamp has. */
-async function messageBuilder(connection: Awaited<ReturnType<typeof connectFork>>, lane: (typeof SVM_FORK_LANES)[number]) {
+type Fork = Awaited<ReturnType<typeof connectFork>>;
+type Lane = (typeof SVM_FORK_LANES)[number];
+const TYPE_AND_VERSION = ["function typeAndVersion() view returns (string)"];
+
+/** The live 2.0 OffRamp the chain's Router has for Solana, if any: a chain can have a 1.6 and a 2.0 one side by side. */
+async function offRamp20(connection: Fork, lane: Lane): Promise<string | undefined> {
   const { provider } = connection.ethers;
+  // EDR refuses an eth_call on a fresh fork of some chains until a block is mined on top of the fork block.
+  await connection.provider.request({ method: "evm_mine", params: [] });
   const router = new Contract(lane.router, ["function getOffRamps() view returns (tuple(uint64 sourceChainSelector, address offRamp)[])"], provider);
-  const { offRamp } = (await router.getOffRamps()).find((entry: { sourceChainSelector: bigint }) => entry.sourceChainSelector === lane.solanaChainSelector);
+  for (const entry of (await router.getOffRamps()) as { sourceChainSelector: bigint; offRamp: string }[]) {
+    if (entry.sourceChainSelector !== lane.solanaChainSelector) continue;
+    const version: string = await new Contract(entry.offRamp, TYPE_AND_VERSION, provider).typeAndVersion();
+    if (version.startsWith("OffRamp 2.")) return entry.offRamp;
+  }
+  return undefined;
+}
+const NO_OFFRAMP_20 = "the Router has no CCIP 2.0 OffRamp for Solana";
+
+/** Messages the way the live Solana Router sends them: the onRamp and OffRamp are the ones the live 2.0 OffRamp has. */
+async function messageBuilder(connection: Fork, lane: Lane) {
+  const { provider } = connection.ethers;
+  const offRamp = await offRamp20(connection, lane);
+  assert.ok(offRamp, NO_OFFRAMP_20);
   const config = await new Contract(
     offRamp,
     ["function getSourceChainConfig(uint64) view returns (tuple(address router, bool isEnabled, bytes[] onRamps, address[] defaultCCVs, address[] laneMandatedCCVs))"],
@@ -94,11 +121,16 @@ async function messageBuilder(connection: Awaited<ReturnType<typeof connectFork>
 }
 
 for (const fork of FORKS) {
-  describe(`fork EVM side: ${fork.networkName}`, () => {
-    it("reads a real send to Solana from the live OnRamp", async () => {
+  const skip = process.env[fork.rpcVariable] ? false : `${fork.rpcVariable} is not set`;
+  describe(`fork EVM side, CCIP 2.0: ${fork.networkName}`, { skip }, () => {
+    it("reads a real send to Solana from the live OnRamp", async (t) => {
       const connection = await connectFork(fork);
       const { ethers } = connection;
       const lane = SVM_FORK_LANES[fork.chainId];
+      await connection.provider.request({ method: "evm_mine", params: [] }); // see offRamp20
+      const onRamp = await new Contract(lane.router, ["function getOnRamp(uint64) view returns (address)"], ethers.provider).getOnRamp(lane.solanaChainSelector);
+      const onRampVersion: string = await new Contract(onRamp, TYPE_AND_VERSION, ethers.provider).typeAndVersion();
+      if (!onRampVersion.startsWith("OnRamp 2.")) return t.skip("the live OnRamp to Solana is not CCIP 2.0");
       const [signer] = await ethers.getSigners();
       const sender = await ethers.deployContract("SvmMessageSender", [lane.router, ZeroAddress]);
       await (await signer.sendTransaction({ to: await sender.getAddress(), value: 10n ** 18n })).wait();
@@ -119,9 +151,10 @@ for (const fork of FORKS) {
       assert.equal(sends[0].messageId, sentEvent.args.messageId);
     });
 
-    it("executes a message from Solana on the live OffRamp, once", async () => {
+    it("executes a message from Solana on the live OffRamp, once", async (t) => {
       const connection = await connectFork(fork);
       const lane = SVM_FORK_LANES[fork.chainId];
+      if (!(await offRamp20(connection, lane))) return t.skip(NO_OFFRAMP_20);
       const receiver = await deployTestContract(connection.ethers, "SvmMessageReceiver", lane.router);
       const message = (await messageBuilder(connection, lane))(await receiver.getAddress());
 
@@ -140,9 +173,10 @@ for (const fork of FORKS) {
       assert.equal(await receiver.messageCount(), 1n);
     });
 
-    it("reports a receiver that reverts, and throws when the retry fails again", async () => {
+    it("reports a receiver that reverts, and throws when the retry fails again", async (t) => {
       const connection = await connectFork(fork);
       const lane = SVM_FORK_LANES[fork.chainId];
+      if (!(await offRamp20(connection, lane))) return t.skip(NO_OFFRAMP_20);
       const receiver = await deployTestContract(connection.ethers, "SvmMessageReceiver", lane.router);
       await (await receiver.setShouldRevert(true)).wait();
       const message = (await messageBuilder(connection, lane))(await receiver.getAddress());
@@ -160,9 +194,10 @@ for (const fork of FORKS) {
       assert.equal(await receiver.messageCount(), 1n);
     });
 
-    it("fails a receiver that runs out of gas, and succeeds with a gasLimitOverride", async () => {
+    it("fails a receiver that runs out of gas, and succeeds with a gasLimitOverride", async (t) => {
       const connection = await connectFork(fork);
       const lane = SVM_FORK_LANES[fork.chainId];
+      if (!(await offRamp20(connection, lane))) return t.skip(NO_OFFRAMP_20);
       const receiver = await deployTestContract(connection.ethers, "SvmGasHungryReceiver", lane.router);
       const message = (await messageBuilder(connection, lane))(await receiver.getAddress(), { ccipReceiveGasLimit: 300_000 }); // needs ~660k
 
@@ -177,9 +212,10 @@ for (const fork of FORKS) {
       assert.equal(await receiver.slots(29), 30n);
     });
 
-    it("rejects a bad message or override before executing any message", async () => {
+    it("rejects a bad message or override before executing any message", async (t) => {
       const connection = await connectFork(fork);
       const lane = SVM_FORK_LANES[fork.chainId];
+      if (!(await offRamp20(connection, lane))) return t.skip(NO_OFFRAMP_20);
       const receiver = await deployTestContract(connection.ethers, "SvmMessageReceiver", lane.router);
       const build = await messageBuilder(connection, lane);
       const good = build(await receiver.getAddress());
@@ -195,10 +231,11 @@ for (const fork of FORKS) {
     });
 
     if (fork.chainId === 11155111) {
-      it("mints CCIP-BnM to the receiver for a token message from Solana", async () => {
+      it("mints CCIP-BnM to the receiver for a token message from Solana", async (t) => {
         const connection = await connectFork(fork);
         const { ethers } = connection;
         const lane = SVM_FORK_LANES[fork.chainId];
+        if (!(await offRamp20(connection, lane))) return t.skip(NO_OFFRAMP_20);
         const { evmToken, solanaMint } = lane.ccipBnM!;
         const receiver = await deployTestContract(ethers, "SvmMessageReceiver", lane.router);
         const receiverAddress = await receiver.getAddress();

@@ -34,7 +34,7 @@ import { CCIP_PROGRAMS, deployCcipPrograms } from "./programs.ts";
 import { resolveAccounts } from "./resolver.ts";
 import { SvmRuntime } from "./runtime.ts";
 import { Sender20 } from "./send20.ts";
-import type { SentMessagesOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
+import type { SentMessagesOptions, SvmSendInstructionOptions, SvmSendOptions, SvmSentMessage } from "./send.ts";
 import { TokenSupport, encodeDecimals, type BurnMintToken, type DeliverToken, type LinkTokenOptions, type TokenOps } from "./tokens.ts";
 import { COMMITTEE_SIZE, COMMITTEE_THRESHOLD, initializeTrustLayer, loadPrograms } from "./trust.ts";
 import { signVerifierResults, sortedCommittee } from "./signatures.ts";
@@ -176,6 +176,13 @@ export interface SvmLocal {
    */
   send(options: SvmSendOptions): Promise<SvmSentMessage>;
   /**
+   * The Router instruction `send` would run, for a sender that signs elsewhere, such as your program's PDA signing it
+   * through CPI: the account list (the sender marked as signer, its fee in native SOL) and the data. Nothing is sent.
+   * Forward the accounts and the data to the Router from your program; `sentMessages({ signature })` then returns the
+   * message, ready for `routeFromSvm`. Same checks as `send`.
+   */
+  sendInstruction(options: SvmSendInstructionOptions): Promise<TransactionInstruction>;
+  /**
    * The messages sent through the Router: in one transaction (`signature`), or in all Router transactions after
    * `afterSignature` (default: since start), oldest first.
    */
@@ -305,6 +312,10 @@ export class Local implements SvmLocal {
     return this.sender.send(options);
   }
 
+  sendInstruction(options: SvmSendInstructionOptions): Promise<TransactionInstruction> {
+    return this.sender.sendInstruction(options);
+  }
+
   sentMessages(options?: SentMessagesOptions): Promise<SvmSentMessage[]> {
     return this.sender.sentMessages(options);
   }
@@ -406,7 +417,7 @@ export class Local implements SvmLocal {
       connection: this.connection,
       programId: this.ccip.offRamp,
       idl: this.offRampIdl,
-      payer: this.payer,
+      payer: this.payer.publicKey,
       config: pda([Buffer.from(SEEDS.config)], this.ccip.offRamp),
       ixData: instructionData(new Uint8Array(0)),
     });

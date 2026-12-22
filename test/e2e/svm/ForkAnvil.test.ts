@@ -1,8 +1,8 @@
 // Fork mode end to end on anvil instead of a Hardhat network: `anvil --fork-url` forks Ethereum Sepolia (CCIP 2.0) and
-// Arbitrum Sepolia (CCIP 1.6), the test contracts are deployed from their compiled artifacts with plain ethers, a real
+// Base Sepolia (CCIP 1.6), the test contracts are deployed from their compiled artifacts with plain ethers, a real
 // `ccipSend` goes to a Solana devnet fork with `routeForkToSvm`, and a real `svm.send` comes back through the live EVM
 // OffRamp with `routeForkFromSvm(evmForkConnection(provider), sent)`. Nothing here uses the Hardhat runtime. Run with
-// `npm run test:svm-fork-evm`; needs anvil (Foundry) on the PATH and ETHEREUM_SEPOLIA_RPC_URL and ARBITRUM_SEPOLIA_RPC_URL
+// `npm run test:svm-fork-evm`; needs anvil (Foundry) on the PATH and ETHEREUM_SEPOLIA_RPC_URL and BASE_SEPOLIA_RPC_URL
 // in the environment or in `.env` (Solana uses SOLANA_DEVNET_RPC_URL when set, else the public endpoint).
 import "dotenv/config"; // as hardhat.config.ts does for the Hardhat fork tests
 import assert from "node:assert/strict";
@@ -28,7 +28,7 @@ const { AnchorProvider, Program, Wallet } = anchor;
 
 const PAIRS = [
   { name: "Ethereum Sepolia", rpcVariable: "ETHEREUM_SEPOLIA_RPC_URL", chainId: 11155111, ccipVersion: "2.0" },
-  { name: "Arbitrum Sepolia", rpcVariable: "ARBITRUM_SEPOLIA_RPC_URL", chainId: 421614, ccipVersion: "1.6" },
+  { name: "Base Sepolia", rpcVariable: "BASE_SEPOLIA_RPC_URL", chainId: 84532, ccipVersion: "1.6" },
 ] as const;
 
 /** Hides the RPC URLs in an error: anvil's upstream errors and ethers errors can carry them. */
